@@ -4,6 +4,7 @@ import hmac
 from html import escape
 from http.cookies import CookieError, SimpleCookie
 from ipaddress import ip_address
+import os
 import signal
 import json
 from queue import Empty
@@ -20,12 +21,36 @@ from urllib.request import Request, urlopen
 
 from .config import load_config, setup
 from .denoise import SpeexDenoise
+from .recording import RECORDING_NAME, Recorder
 from .live_head import LiveHead, PANEL_LEVELS, empty_snapshot, validate_startup_levels
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'web'
 SESSION_COOKIE = 'softhead_session'
 SESSION_SECONDS = 12 * 60 * 60
+
+
+POWER_OFF_REQUIRED = '机身仍开着，请确认关机后再脱网'
+
+
+def query_nrl_device(url, callsign, ssid, *, opener=None):
+    if not url:
+        return None
+    body = json.dumps({'callsign': callsign, 'ssid': ssid}).encode()
+    try:
+        request = Request(url, data=body, headers={'Content-Type': 'application/json'})
+        with (opener or urlopen)(request, timeout=1) as response:
+            result = json.load(response)
+        if result.get('code') == 20001 and result.get('message') == '操作失败':
+            return {}  # Unregistered SSID.
+        device = result.get('data')
+        if (result.get('code') == 20000 and isinstance(device, dict) and
+                device.get('callsign') == callsign and device.get('ssid') == ssid and
+                type(device.get('is_online')) is bool):
+            return device
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def hardware_panel_warning(url, callsign, ssids):
@@ -36,24 +61,11 @@ def hardware_panel_warning(url, callsign, ssids):
     online = []
     uncertain = False
     for ssid in ssids:
-        body = json.dumps({'callsign': callsign, 'ssid': ssid}).encode()
-        request = Request(url, data=body,
-                          headers={'Content-Type': 'application/json'})
-        try:
-            with urlopen(request, timeout=1) as response:
-                result = json.load(response)
-            if result.get('code') == 20001 and result.get('message') == '操作失败':
-                continue  # This SSID is not registered on the server.
-            device = result.get('data')
-            if (result.get('code') != 20000 or not isinstance(device, dict) or
-                    device.get('callsign') != callsign or device.get('ssid') != ssid or
-                    type(device.get('is_online')) is not bool):
-                uncertain = True
-                continue
-            if device['is_online'] and device.get('dev_model') == 14:
-                online.append(f'{callsign}-{ssid}')
-        except (OSError, ValueError, AttributeError):
+        device = query_nrl_device(url, callsign, ssid)
+        if device is None:
             uncertain = True
+        elif device.get('is_online') and device.get('dev_model') == 14:
+            online.append(f'{callsign}-{ssid}')
     if online:
         return f"硬机头 {'、'.join(online)} 在线。同时联网可能使硬机头卡顿。"
     if uncertain:
@@ -62,17 +74,24 @@ def hardware_panel_warning(url, callsign, ssids):
 
 
 class LiveSession:
-    def __init__(self, address, allow_tx, identity, host_ssid, tx_limit, idle_seconds):
+    def __init__(self, address, allow_tx, identity, host_ssid, tx_limit, idle_seconds, recorder=None, device_status_url=None):
         self.address = address
         self.allow_tx = allow_tx
         self.identity = identity
         self.host_ssid = host_ssid
         self.tx_limit = tx_limit
         self.idle_seconds = idle_seconds
+        self.recorder = recorder
+        self.device_status_url = device_status_url
+        self.host_status_lock = threading.Lock()
+        self.host_status = None
+        self.host_status_checked = 0
+        self.host_status_pending = False
         self.lock = threading.Lock()
         self.head = None
         self.last_activity = monotonic()
         self.off_since = None
+        self.off_since_nrl = False
         self.offline_reason = None
         self.disconnecting = False
 
@@ -81,11 +100,34 @@ class LiveSession:
         head = self.head
         return head if head is not None and not head.stop_event.is_set() else None
 
+    def lookup_host_online(self):
+        device = query_nrl_device(self.device_status_url, self.identity.callsign, self.host_ssid)
+        return device['is_online'] if device and device.get('dev_model') == 14 else None
+
+    def host_online_hint(self):
+        if not self.device_status_url:
+            return None
+        with self.host_status_lock:
+            age = monotonic() - self.host_status_checked
+            if age >= 5 and not self.host_status_pending:
+                self.host_status_pending = True
+                threading.Thread(target=self.refresh_host_status, daemon=True).start()
+            return self.host_status if age < 10 else None
+
+    def refresh_host_status(self):
+        status = self.lookup_host_online()
+        with self.host_status_lock:
+            self.host_status = status
+            self.host_status_checked = monotonic()
+            self.host_status_pending = False
+
     @property
     def snapshot(self):
         head = self.active
+        state = head.snapshot if head else empty_snapshot()
         return {
-            **(head.snapshot if head else empty_snapshot()),
+            **state,
+            'host_nrl_online': self.host_online_hint() if head and not state['host_fresh'] else None,
             'network_enabled': head is not None,
             'station': f'{self.identity.callsign}-{self.identity.ssid}',
             'offline_idle_seconds': self.idle_seconds,
@@ -93,10 +135,12 @@ class LiveSession:
         }
 
     def close_head(self, reason):
-        if self.head is not None and not self.head.close():
-            return '软机头正在释放连接，请稍后重试'
-        self.head = None
+        if self.head is not None:
+            if not self.head.close():
+                return '软机头正在释放连接，请稍后重试'
+            self.head = None
         self.off_since = None
+        self.off_since_nrl = False
         self.offline_reason = reason
         return None
 
@@ -112,7 +156,7 @@ class LiveSession:
                     return error
             if self.head is None:
                 self.head = LiveHead(self.address, self.allow_tx, identity=self.identity,
-                                     host_ssid=self.host_ssid, tx_limit=self.tx_limit)
+                                     host_ssid=self.host_ssid, tx_limit=self.tx_limit, recorder=self.recorder)
             self.last_activity = monotonic()
         return None
 
@@ -134,11 +178,19 @@ class LiveSession:
                 state = head.snapshot
             if self.radio_busy(state):
                 return '机身正在操作或发射，请稍后再脱网'
+            if state['power'] != 'off':
+                host_online = self.lookup_host_online()
+                state = head.snapshot
+                if self.radio_busy(state):
+                    return '机身正在操作或发射，请稍后再脱网'
+                if host_online is False:
+                    with self.lock:
+                        return self.close_head('host-offline')
             if not state['online'] or state['power'] == 'unknown':
                 return '机身电源状态未同步，软机头保持联网'
             if state['power'] == 'on':
                 if not shutdown:
-                    return '机身仍开着，请确认关机后再脱网'
+                    return POWER_OFF_REQUIRED
                 error = head.request('power', 'off')
                 if error:
                     return error
@@ -149,7 +201,10 @@ class LiveSession:
                         break
                     sleep(.05)
                 else:
-                    return '未收到机身关机回显，软机头保持联网'
+                    if self.lookup_host_online() is not False or self.radio_busy(head.snapshot):
+                        return '未收到机身关机回显，软机头保持联网'
+                    with self.lock:
+                        return self.close_head('host-offline')
             with self.lock:
                 return self.close_head('manual')
         finally:
@@ -167,18 +222,19 @@ class LiveSession:
             if head is None or self.disconnecting:
                 return
             state = head.snapshot
-            if state['busy'] or state['tx'] or state['tx_releasing'] or state['power'] == 'on':
+            if self.radio_busy(state):
                 self.off_since = None
                 return
+            host_offline = not state['host_fresh'] and self.host_online_hint() is False
             now = monotonic()
-            if state['power'] == 'off':
+            if state['power'] == 'off' or host_offline:
                 if self.off_since is None:
                     self.off_since = now
-            elif state['lcd'] != [' ' * 10] * 2:
-                # A blank display may go quiet after confirmed shutdown. A new display resets it.
+                self.off_since_nrl = state['power'] != 'off'
+                if now - max(self.off_since, self.last_activity) >= self.idle_seconds:
+                    self.close_head('host-offline-idle' if host_offline else 'power-off-idle')
+            elif self.off_since_nrl or state['power'] == 'on' or state['lcd'] != [' ' * 10] * 2:
                 self.off_since = None
-            if self.off_since is not None and now - max(self.off_since, self.last_activity) >= self.idle_seconds:
-                self.close_head('power-off-idle')
 
     def request(self, action, value):
         with self.lock:
@@ -195,6 +251,19 @@ class LiveSession:
 class PreviewServer(ThreadingHTTPServer):
     tls = None
     authorization = None
+
+    def recording_status(self):
+        session = self.live
+        head = session.active if session else None
+        status = self.recorder.status()
+        return {
+            **status,
+            'dates': sorted({re.search(r'\d{4}-\d{2}-\d{2}', entry['name'])[0] for entry in status['files']}),
+            'station': f'{session.identity.callsign}-{session.identity.ssid}' if session else None,
+            'host': f'{session.identity.callsign}-{session.host_ssid}' if session else None,
+            'network_enabled': head is not None,
+            'online': bool(head and head.snapshot['online']),
+        }
 
     def service_actions(self):
         if self.live is not None:
@@ -248,6 +317,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             if query.get('protocol') == ['1']:
                 return '/softhead/?protocol=1'
             return '/softhead/'
+        if self.route == '/mock/recordings.html':
+            return '/softhead/recordings.html'
         if self.route in ('/', '/index.html', '/live.html'):
             return '/softhead/debug/'
         return None
@@ -373,6 +444,56 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         if not self.trusted() or self.headers.get('Origin') != self.origin:
             self.send_error(403)
             return
+        self.handle_action()
+
+    def handle_action(self):
+        if self.route == '/recordings/delete':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 1 <= size <= 200:
+                    raise ValueError
+                self.connection.settimeout(2)
+                body = json.loads(self.rfile.read(size))
+                name = body['name']
+                if not isinstance(name, str) or not RECORDING_NAME.fullmatch(name):
+                    raise ValueError
+                recorder = self.server.recorder
+                recorder.delete(name)
+            except (ValueError, KeyError, TypeError, TimeoutError):
+                self.json_reply({'error': '录音文件无效'}, 400)
+                return
+            except FileNotFoundError:
+                self.json_reply({'error': '录音文件已不存在'}, 404)
+                return
+            except BlockingIOError as error:
+                self.json_reply({'error': str(error)}, 409)
+                return
+            except OSError:
+                self.json_reply({'error': '无法删除录音文件'}, 503)
+                return
+            self.json_reply({'deleted': name})
+            return
+        if self.route == '/recordings/state':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 1 <= size <= 100:
+                    raise ValueError
+                self.connection.settimeout(2)
+                enabled = json.loads(self.rfile.read(size))['enabled']
+                if type(enabled) is not bool:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, TimeoutError):
+                self.json_reply({'error': '无效的录音操作'}, 400)
+                return
+            try:
+                if enabled and self.server.live is None:
+                    raise OSError('尚未配置 NRL 连接')
+                self.server.recorder.set_enabled(enabled)
+            except OSError as error:
+                self.json_reply({'error': str(error)}, 503)
+                return
+            self.json_reply(self.server.recording_status())
+            return
         if self.route != '/live/action' or self.server.live is None:
             self.send_error(404)
             return
@@ -406,7 +527,7 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             elif isinstance(action, str) and action in PANEL_LEVELS:
                 if type(value) is not int or not 1 <= value <= PANEL_LEVELS[action][1]:
                     raise ValueError
-            elif action not in ('key', 'key-hold', 'dial', 'step', 'volume', 'mic', 'power') or not isinstance(value, str):
+            elif action not in ('key', 'key-hold', 'dial', 'dial-sync', 'step', 'volume', 'mic', 'power') or not isinstance(value, str):
                 raise ValueError
         except (ValueError, KeyError, TypeError, TimeoutError):
             self.json_reply({'error': '无效操作'}, 400)
@@ -419,14 +540,19 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             self.send_error(403)
             return
         if action == 'network':
-            if value == 'on' and self.server.live.active is None:
-                warning = hardware_panel_warning(self.server.device_status_url, self.server.live.identity.callsign,
+            live = self.server.live
+            if value == 'on' and live.active is None:
+                warning = hardware_panel_warning(self.server.device_status_url, live.identity.callsign,
                                                  self.server.hardware_panel_ssids)
                 if warning:
                     self.json_reply({'error': warning, 'confirm_network': True}, 409)
                     return
             if value in ('off-if-powered-off', 'shutdown-and-off'):
-                error = self.server.live.disconnect_after_power_off(shutdown=value == 'shutdown-and-off')
+                error = self.server.live.disconnect_after_power_off(
+                    shutdown=value == 'shutdown-and-off')
+                if error == POWER_OFF_REQUIRED:
+                    self.json_reply({'error': error, 'confirm_shutdown': True}, 409)
+                    return
             else:
                 error = self.server.live.set_network(value != 'off')
         else:
@@ -467,7 +593,10 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
 
     def do_HEAD(self):
         if not self.redirect_panel() and self.authorized():
-            self.static_page(self.route)
+            if self.route.startswith('/recordings/file/'):
+                self.recording_file()
+            else:
+                self.static_page(self.route)
 
     def do_GET(self):
         if self.redirect_panel() or not self.authorized():
@@ -485,6 +614,15 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                     ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
                 snapshot['tx_enabled'] = False
             self.json_reply(snapshot)
+            return
+        if route == '/recordings/state':
+            if not self.trusted():
+                self.send_error(403)
+            else:
+                self.json_reply(self.server.recording_status())
+            return
+        if route.startswith('/recordings/file/'):
+            self.recording_file()
             return
         if route != '/audio':
             self.static_page(route)
@@ -521,6 +659,52 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             if denoise:
                 denoise.close()
 
+    def recording_file(self):
+        name = self.route.removeprefix('/recordings/file/')
+        recorder = self.server.recorder
+        path = recorder.directory / name
+        if not RECORDING_NAME.fullmatch(name) or path.is_symlink() or not path.is_file():
+            self.send_error(404)
+            return
+        try:
+            stream = path.open('rb')
+        except FileNotFoundError:
+            self.send_error(404)
+            return
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get('Range')
+            if requested:
+                match = re.fullmatch(r'bytes=(\d{0,19})-(\d{0,19})', requested)
+                if match and (match[1] or match[2]):
+                    start = int(match[1]) if match[1] else max(0, size - int(match[2]))
+                    if match[1] and match[2]:
+                        end = min(end, int(match[2]))
+                if not match or not (match[1] or match[2]) or start > end:
+                    self.send_response(416)
+                    self.send_header('Content-Range', f'bytes */{size}')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+            self.send_response(206 if requested else 200)
+            self.send_header('Content-Type', 'audio/mpeg')
+            self.send_header('Cache-Control', 'private, no-store')
+            self.send_header('Accept-Ranges', 'bytes')
+            if requested:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            remaining = end - start + 1
+            self.send_header('Content-Length', str(remaining))
+            self.end_headers()
+            if self.command != 'HEAD':
+                stream.seek(start)
+                try:
+                    while remaining and (data := stream.read(min(65536, remaining))):
+                        self.wfile.write(data)
+                        remaining -= len(data)
+                except OSError:
+                    pass
+
     def session_alive(self):
         expiry = getattr(self, 'auth_expiry', None)
         return expiry is None or expiry > time()
@@ -548,6 +732,8 @@ def main():
     args = parser.parse_args()
     try:
         config = load_config(args.config) if args.config.exists() or args.config != Path('config.toml') else {}
+        if 'profiles' in config:
+            parser.error('此公开版本仅支持单套 [nrl] 配置，请使用 config.example.toml 配置')
         web, nrl, bind, port, origin, proxies, hosts, username, password, identity = setup(config, args.config.parent)
         tls = None
         if origin and not proxies:
@@ -571,17 +757,22 @@ def main():
         server.loopback_hosts = {f'127.0.0.1:{server.server_port}', f'localhost:{server.server_port}'}
         server.allowed_hosts = {host.lower() for host in hosts}
         server.web_files = {path.name for path in DIST.iterdir() if path.is_file()}
+        recording_root = Path(os.environ.get('SOFTHEAD_RECORDINGS', 'recordings'))
+
         server.device_status_url = nrl.get('device_status_url')
         server.hardware_panel_ssids = nrl.get('hardware_panel_ssids', [])
+        server.recorder = Recorder(recording_root, station=identity)
         server.live = LiveSession((nrl['host'], nrl.get('port', 60050)), nrl.get('allow_tx', False),
                                   identity, nrl['host_ssid'], nrl.get('tx_limit_seconds', 60),
-                                  nrl.get('offline_idle_seconds', 300)) if identity else None
+                                  nrl.get('offline_idle_seconds', 300), server.recorder,
+                                  server.device_status_url) if identity else None
         print(f'软机头网页 {origin or f"http://127.0.0.1:{server.server_port}"}/softhead/', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            server.recorder.set_enabled(False)
             if server.live is not None:
                 server.live.set_network(False)
 

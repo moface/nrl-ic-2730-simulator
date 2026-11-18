@@ -7,3 +7,5 @@ config/
 *.pem
 *.key
 *password*.txt
+
+/recordings/

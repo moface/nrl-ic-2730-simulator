@@ -9,8 +9,9 @@ export function encodeALaw(sample) {
   return (sign | (segment << 4) | step) ^ 0x55;
 }
 
-export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, onActivity, spaceShortcut = false }) {
+export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, onActivity, onStatus, spaceShortcut = false }) {
   let state, gesture, lastStop;
+  let statusRevision = 0;
   let requestedWhileBlocked = false;
   let requestingMic = false;
   let closed = false;
@@ -27,7 +28,9 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
   function updateControls() {
     for (const button of buttons) {
       const held = gesture?.button === button;
-      button.disabled = !gesture && !available();
+      const blocked = !gesture && !available();
+      button.disabled = !onStatus && blocked;
+      if (onStatus) button.setAttribute('aria-disabled', String(blocked));
       button.title = !supported ? '麦克风需要 HTTPS' :
         !state?.tx_enabled ? '桥接尚未启用实机发射' :
         requestingMic ? '等待麦克风授权' :
@@ -45,7 +48,16 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     }
   }
 
-  function release() {
+  function showStatus(message, warn) {
+    statusRevision++;
+    onStatus?.(message, warn);
+  }
+
+  function hasRadioTx() {
+    return state?.flags?.some(labels => labels.includes('TX'));
+  }
+
+  function release(reason = '') {
     const previous = gesture;
     if (!previous) return;
     gesture = null;
@@ -55,6 +67,23 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     if (previous.started) {
       const done = send('tx-stop', previous.token).then(() => true, () => false);
       lastStop = { sessionId: previous.sessionId, done };
+    }
+    if (onStatus) {
+      const result = reason || (previous.radioConfirmed ? '机身已确认 TX' :
+        previous.ready ? '本次未收到机身 TX 回显' :
+        previous.started ? '按下请求未确认' : `未发送 PTT · 松手时${previous.pendingStage}`);
+      if (previous.started) {
+        const stop = lastStop;
+        showStatus(`正在释放 · ${result}`);
+        const revision = statusRevision;
+        stop.done.then(ok => {
+          if (!gesture && lastStop === stop && statusRevision === revision) {
+            showStatus(`${ok ? '桥接已处理释放' : '释放请求失败'} · ${result}`, !ok || !previous.radioConfirmed);
+          }
+        });
+      } else {
+        showStatus(result, true);
+      }
     }
     onActivity?.();
     if (previous.node) previous.node.port.onmessage = null;
@@ -68,24 +97,38 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     if (gesture) {
       const ownsTx = gesture.sessionId && state?.tx_session === gesture.sessionId;
       if (ownsTx) gesture.confirmed = true;
+      if (!hasRadioTx()) gesture.waitForTxClear = false;
+      if (ownsTx && hasRadioTx() && !gesture.waitForTxClear && !gesture.radioConfirmed) {
+        gesture.radioConfirmed = true;
+        showStatus('机身已确认 TX');
+      }
       if (state?.host_fresh) gesture.finishSync?.();
       if (!radioReady() ||
           (!gesture.started && (state.busy || (state.tx && state.tx_session !== lastStop?.sessionId))) ||
-          (gesture.started && !state.host_fresh) || (gesture.confirmed && !ownsTx)) release();
+          (gesture.started && !state.host_fresh) || (gesture.confirmed && !ownsTx)) {
+        release(!state?.online ? '连接中断' : !state.host_fresh ? '机身回传中断' : '机身或桥接状态已变化');
+      }
     }
     updateControls();
   }
 
   function fail(current, error) {
     if (gesture !== current) return;
-    release();
-    notify(error.name === 'NotAllowedError' ? '请允许浏览器使用麦克风，再按住 PTT' : error.message);
+    const message = error.name === 'NotAllowedError' ? '请允许浏览器使用麦克风，再按住 PTT' : error.message;
+    release(message);
+    notify(message);
   }
 
   async function press(button) {
-    if (gesture || closed || document.hidden || !available()) return;
+    if (gesture || closed || document.hidden) return;
+    if (!available()) {
+      showStatus(`未发出 · ${button.title}`, true);
+      return;
+    }
     const current = { token: crypto.randomUUID().replaceAll('-', ''), button, frames: [] };
     gesture = current;
+    current.pendingStage = '正在打开麦克风';
+    showStatus(current.pendingStage);
     onActivity?.();
     updateControls();
     if (!state.host_fresh) {
@@ -109,8 +152,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     }
     requestingMic = true;
     current.startupTimer = setTimeout(() => {
-      fail(current, new Error(state?.host_fresh ? '麦克风未就绪，请检查权限后重新按住 PTT' :
-        '机身未回应状态查询，请检查机身盒子是否在线，再重新按住 PTT'));
+      fail(current, new Error(`PTT 准备超时 · ${current.pendingStage}`));
     }, 5000);
     try {
       const sessionId = crypto.subtle.digest('SHA-256', new TextEncoder().encode(current.token))
@@ -123,6 +165,8 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
         return;
       }
       current.stream = stream;
+      current.pendingStage = '正在初始化麦克风处理';
+      showStatus(current.pendingStage);
       await sessionId;
       if (gesture !== current) return;
       stream.getAudioTracks()[0].addEventListener('ended', () => {
@@ -146,6 +190,8 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
       silent.gain.value = 0;
       node.connect(silent).connect(context.destination);
       context.createMediaStreamSource(current.stream).connect(node);
+      current.pendingStage = '正在等待麦克风首帧';
+      showStatus(current.pendingStage);
       node.port.onmessage = event => sendFrame(current, event.data);
       await resume;
     } catch (error) {
@@ -170,6 +216,10 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     current.busy = true;
     try {
       if (!current.started) {
+        if (!state.host_fresh) {
+          current.pendingStage = '正在等待机身状态同步';
+          showStatus(current.pendingStage);
+        }
         await current.sync;
         if (gesture !== current) return;
         if (lastStop && !await lastStop.done && state?.tx) {
@@ -178,12 +228,15 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
         if (gesture !== current) return;
         clearTimeout(current.startupTimer);
         current.started = true;
+        current.waitForTxClear = hasRadioTx();
+        showStatus('正在发送 PTT 按下请求');
         await send('tx-start', current.token);
         if (gesture !== current) {
           send('tx-stop', current.token).catch(() => {});
           return;
         }
         current.ready = true;
+        if (!current.radioConfirmed) showStatus('桥接已接受请求，等待机身 TX 回显');
         onLevel?.(current.level);
       }
       while (gesture === current && current.frames.length) {
@@ -204,7 +257,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
       press(button);
     });
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
-      button.addEventListener(type, release);
+      button.addEventListener(type, () => release());
     }
     button.addEventListener('keydown', event => {
       if (![' ', 'Enter'].includes(event.key)) return;
@@ -227,6 +280,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
       if (panelButton) focusedButton.blur();
       playbackVolume?.blur();
       if (!available() && !gesture) {
+        showStatus(`未发出 · ${buttons[0].title}`, true);
         if (onBlocked) {
           requestedWhileBlocked = true;
           updateControls();
@@ -241,7 +295,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
   window.addEventListener('keyup', event => {
     if ([' ', 'Enter', 'Escape'].includes(event.key)) release();
   });
-  window.addEventListener('blur', release);
+  window.addEventListener('blur', () => release());
   document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
   window.addEventListener('pagehide', () => {
     closed = true;

@@ -6,6 +6,12 @@ services:
       - "${SOFTHEAD_BIND:-127.0.0.1}:${SOFTHEAD_PORT:-8787}:8787"
     volumes:
       - ./config:/config:ro
+      - recordings:/recordings
+    environment:
+      TZ: ${SOFTHEAD_TZ:-UTC}
     restart: unless-stopped
     init: true
     stop_grace_period: 20s
+
+volumes:
+  recordings:

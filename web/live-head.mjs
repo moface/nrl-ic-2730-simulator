@@ -10,12 +10,13 @@ export async function command(action, value, audio, endpoint = 'live/action') {
   const response = await fetch(endpoint, {
     method: 'POST', headers, keepalive: action === 'tx-stop',
     body: JSON.stringify({ action, value, audio }),
-    signal: AbortSignal.timeout(value === 'shutdown-and-off' ? 17000 : action === 'network' ? 4500 : 700),
+    signal: AbortSignal.timeout(value === 'shutdown-and-off' ? 20000 : action === 'network' ? 4500 : 700),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.error) {
     const error = new Error(result?.error || `操作未送达（HTTP ${response.status}）`);
     if (response.status === 409 && result?.confirm_network === true) error.confirmNetwork = true;
+    if (response.status === 409 && result?.confirm_shutdown === true) error.confirmShutdown = true;
     throw error;
   }
 }
@@ -184,7 +185,7 @@ function mount() {
       state = await response.json();
       updateDisplay(state.lcd, state.meter, state.flags, state.meter_bytes);
       const power = {on:'开机', off:'关机', unknown:'待同步'}[state.power];
-      link.textContent = state.network_enabled === false ? (state.offline_reason === 'power-off-idle' ? '软机头已自动脱网（关机闲置超时）' : '软机头已脱网，请从实机面板联网') : state.online ? `NRL 在线 · 机身${power}${state.tx ? ' · PTT 请求保持中' : state.tx_releasing ? ' · 正在释放 PTT' : ''}` : 'NRL 离线';
+      link.textContent = state.network_enabled === false ? (state.offline_reason === 'host-offline-idle' ? '软机头已自动脱网（机身盒子离线闲置超时）' : state.offline_reason === 'power-off-idle' ? '软机头已自动脱网（关机闲置超时）' : '软机头已脱网，请从实机面板联网') : state.online ? `NRL 在线 · 机身${power}${state.tx ? ' · PTT 请求保持中' : state.tx_releasing ? ' · 正在释放 PTT' : ''}` : 'NRL 离线';
     } catch (error) {
       state = null;
       updateDisplay([]);

@@ -98,6 +98,12 @@ function drawBand(raw, labels, level, meterBytes, lcdMuted) {
 export function mountRealPanel() {
   const $ = selector => document.querySelector(selector);
   const notice = $('#notice');
+  const syncButton = document.createElement('button');
+  syncButton.type = 'button';
+  syncButton.className = 'sync-radio';
+  syncButton.textContent = '免重启同步';
+  syncButton.hidden = true;
+  notice.after(syncButton);
   let message = '';
   let operationError = '';
   let pttBlocked = '';
@@ -120,19 +126,26 @@ export function mountRealPanel() {
     else if (state?.live_available === false) issue = '尚未配置 NRL 实机连接。请检查服务端的 NRL 配置。';
     else if (!networkPending && state?.network_enabled) {
       if (!state.online) issue = '软机头未连上 NRL。请检查 NRL 服务器和网络。';
-      else if (state.wake_result === 'no-handshake' || state.wake_result === 'no-display') {
+      else if (state.host_nrl_online === false && state.power !== 'off') {
+        issue = 'NRL 显示机身盒子已离线。请检查机身供电和网络，或点击脱网。';
+      } else if (state.wake_result === 'no-handshake' || state.wake_result === 'no-display') {
         issue = '机身开机回显不完整。请确认机身盒子在线，再长按电源重试。';
       } else if (state.power === 'on' && (state.locked || !state.dial_ready)) {
         const fixes = [];
         if (state.locked) fixes.push('面板已锁定，请长按 MENU 解锁。');
-        if (!state.dial_ready) fixes.push('调谐旋钮未同步。请在网页长按电源关机，等屏幕熄灭后再长按开机。');
+        if (!state.dial_ready) fixes.push(state.dial_sync_result && state.dial_sync_result !== 'ok'
+          ? '上次同步未完成：' + state.dial_sync_result + '。请核对屏幕后重试。'
+          : '调谐旋钮未同步。点击「免重启同步」建立计数基线并恢复原频率／信道。');
         issue = fixes.join(' ');
       }
     }
     const warning = issue || operationError || pttBlocked;
-    const text = warning || message;
+    const text = state?.dial_sync_phase ? '免重启同步：' + state.dial_sync_phase + '…' : warning || message;
     if (notice.textContent !== text) notice.textContent = text;
     notice.classList.toggle('notice-warning', !!warning);
+    syncButton.hidden = !!state?.dial_sync_phase || !(state?.network_enabled && state?.online && state.power === 'on' && !state.dial_ready) && !synchronizing;
+    syncButton.disabled = !!state?.locked || synchronizing || networkPending || !!state?.busy || !!state?.tx || !!state?.tx_releasing;
+    syncButton.textContent = synchronizing ? '同步中…' : '免重启同步';
   }
   const controls = $('.controls-bar');
   controls.setAttribute('aria-label', '实机控制');
@@ -145,6 +158,7 @@ export function mountRealPanel() {
   networkButton.disabled = true;
   $('.debug-link').before(networkButton);
   let networkPending = false;
+  let synchronizing = false;
   const displayCache = [null, null];
   let menuActive = false;
   let fastPollUntil = 0;
@@ -167,10 +181,19 @@ export function mountRealPanel() {
   for (const button of document.querySelectorAll('[data-mic]')) {
     button.disabled = !supportedMic.has(button.dataset.mic);
   }
+  const pttStatus = document.createElement('span');
+  pttStatus.className = 'ptt-status';
+  pttStatus.setAttribute('role', 'status');
+  pttStatus.textContent = 'PTT 待命';
+  $('#ptt').before(pttStatus);
   const transmit = mountPtt({
     buttons: [$('#ptt'), $('#micPtt')], send: (action, value, audio) =>
       command(action, value, audio, debug + 'live/action'),
     worklet: debug + 'mic-worklet.js', notify: warn, onLevel: receive?.setTransmitLevel, spaceShortcut: true,
+    onStatus: (text, warn) => {
+      pttStatus.textContent = text;
+      pttStatus.classList.toggle('ptt-status-warning', !!warn);
+    },
     onActivity: () => {
       pttPollUntil = performance.now() + 1800;
       if (refreshTimer !== undefined) {
@@ -231,6 +254,33 @@ export function mountRealPanel() {
     return null;
   }
 
+  syncButton.addEventListener('click', async () => {
+    if (networkPending || powerPending || !state?.online || state.power !== 'on' ||
+        state.locked || state.busy || state.tx || state.tx_releasing ||
+        state.flags?.some(flags => flags.includes('TX'))) return;
+    synchronizing = true;
+    networkPending = true;
+    pending.length = 0;
+    render();
+    try {
+      await command('dial-sync', 'start', undefined, debug + 'live/action');
+      show('正在同步调谐计数，完成后恢复原频率／信道…');
+      const started = await waitForRadio(radio => radio.dial_sync_phase, 3000);
+      if (!started) throw new Error('未确认同步任务开始，请检查连接后重试');
+      const result = await waitForRadio(radio => !radio.dial_sync_phase && (radio.dial_ready || radio.dial_sync_result), 185000);
+      if (!result?.dial_ready || result.dial_sync_result !== 'ok') {
+        throw new Error(result?.dial_sync_result || '同步尚未完成，请核对机身连接和屏幕状态');
+      }
+      show('左右调谐计数已同步，原频率／信道已恢复');
+    } catch (error) {
+      warn(error.message);
+    } finally {
+      synchronizing = false;
+      networkPending = false;
+      render();
+    }
+  });
+
   async function connectAndPowerOn() {
     if (!await confirmNetwork('联网并开机', '软机头已脱网。要联网并开启机身吗？', '取消', '联网并开机')) return;
     networkPending = true;
@@ -263,15 +313,6 @@ export function mountRealPanel() {
   networkButton.addEventListener('click', async () => {
     if (networkPending || networkDialog.open || !state) return;
     const enable = !state.network_enabled;
-    const power = state.power;
-    if (!enable) {
-      if (power !== 'on' && power !== 'off') {
-        show('机身电源状态未同步，软机头保持联网');
-        return;
-      }
-      if (power === 'on' && !await confirmNetwork('关机后脱网',
-        '机身仍开着。确认后先关机，收到关机回显后软机头才会脱网。', '取消', '关机并脱网')) return;
-    }
     networkPending = true;
     render();
     try {
@@ -279,10 +320,17 @@ export function mountRealPanel() {
       if (!enable) {
         pending.length = 0;
         transmit.setState(null);
-        if (power === 'on') show('正在关机，等待机身回显…');
-        await command('network', power === 'on' ? 'shutdown-and-off' : 'off-if-powered-off', undefined, endpoint);
+        try {
+          await command('network', 'off-if-powered-off', undefined, endpoint);
+        } catch (error) {
+          if (!error.confirmShutdown) throw error;
+          if (!await confirmNetwork('关机后脱网',
+            '机身仍开着。确认后先关机，收到关机回显后软机头才会脱网。', '取消', '关机并脱网')) return;
+          show('正在关机，等待机身回显…');
+          await command('network', 'shutdown-and-off', undefined, endpoint);
+        }
         state = null;
-        show('机身已关机，软机头已脱网');
+        show('软机头已脱网');
         return;
       }
       if (await connectNetwork()) show('正在连接软机头');
@@ -326,7 +374,7 @@ export function mountRealPanel() {
     $('#status-freq').textContent = frequency ? `${frequency} MHz` : '—';
     const phases = { handshake: '等待开机握手', pressing: '开机长按', waiting: '等待机身回显' };
     $('#status-mode').textContent = state && !networkEnabled ? '已脱网' : !online ? '连接中或离线' :
-      phases[state.wake_phase] || (on ? '机身开机' : state.power === 'off' ? '机身关机' : '待同步');
+      phases[state.wake_phase] || (state.host_nrl_online === false ? '机身盒子离线' : on ? '机身开机' : state.power === 'off' ? '机身关机' : '待同步');
     liveBadge.textContent = state && !networkEnabled ? `${state.station || '软机头'} · 已脱网` :
       online ? `实机连接 · ${state.station || '软机头'}` : '实机连接 · 未同步';
     for (let i = 0; i < 2; i++) {
@@ -377,7 +425,8 @@ export function mountRealPanel() {
         show('尚未配置 NRL 实机连接，可返回仿真页使用');
       }
       if (!state.network_enabled && (previous === null || previous.network_enabled)) {
-        show(state.offline_reason === 'power-off-idle' ?
+        show(state.offline_reason === 'host-offline-idle' ? '机身盒子离线且超过闲置时限，软机头已自动脱网' :
+          state.offline_reason === 'power-off-idle' ?
           '机身关机且超过闲置时限，软机头已自动脱网' : '软机头已脱网');
       }
       const frequencies = (state.lcd || []).map(raw => parseDisplayText(raw).fullFrequency);
@@ -396,7 +445,7 @@ export function mountRealPanel() {
       pending.length = 0;
     }
     hasPolled = true;
-    transmit.setState(networkPending ? null : state);
+    transmit.setState(networkPending || !state?.dial_ready ? null : state);
     render();
     const now = performance.now();
     const fast = !document.hidden && state?.online && state.power === 'on' &&
@@ -405,7 +454,7 @@ export function mountRealPanel() {
   }
 
   function ready() {
-    if (!networkPending && state?.online && !state.busy && !state.tx && !state.tx_releasing && state.power === 'on') return true;
+    if (!networkPending && state?.dial_ready && state?.online && !state.busy && !state.tx && !state.tx_releasing && state.power === 'on') return true;
     warn('机身暂时无法操作。请确认已联网、已开机，并等待当前操作完成。');
     return false;
   }
@@ -424,6 +473,7 @@ export function mountRealPanel() {
 
   function canStageLevels(kind) {
     return kind in knobScales && !networkPending && !powerPending && !state?.busy &&
+      (state?.power !== 'on' || state.dial_ready) &&
       (!state?.network_enabled || state.power === 'off');
   }
 
@@ -495,6 +545,10 @@ export function mountRealPanel() {
         } finally { powerPending = false; }
         return;
       }
+      if (key === 'menu' && held && state?.locked && state.online && state.power === 'on' && !state.busy) {
+        await send('key-hold', 'menu');
+        return;
+      }
       if (!panelKeys.includes(key) || !ready()) return;
       const value = ['main', 'vfo', 'mr'].includes(key) ? `${sideName[band]}-${key}` : key;
       pending.length = 0;
@@ -509,6 +563,11 @@ export function mountRealPanel() {
     },
     mic(key, held) {
       if (networkPending || !supportedMic.has(key)) return;
+      if (key === 'clr' && state?.online && state.power === 'on' && !state.dial_ready &&
+          !state.busy && !state.tx && !state.tx_releasing) {
+        send('mic', 'clr');
+        return;
+      }
       if (key === 'home') {
         if (!held) { show('HOME 短按键码待确认'); return; }
         const main = mainSide();

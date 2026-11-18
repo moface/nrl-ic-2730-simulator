@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>接收录音 · IC-2730E</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="recordings.css">
+</head>
+<body>
+<main class="recordings">
+  <a href="./?mode=live">返回实机面板</a>
+  <h1>接收录音</h1>
+  <section class="recording-controls">
+    <button id="recording-toggle" type="button" disabled>开启录音</button>
+    <p id="recording-status" role="status">正在读取录音状态</p>
+  </section>
+  <h2>录音文件</h2>
+  <section class="recording-filters" aria-label="录音筛选">
+    <label>机头<select id="filter-station"><option value="">最近使用的机头</option></select></label>
+    <div class="date-filter">日期
+      <details id="date-picker"><summary id="date-summary"></summary>
+        <div class="calendar-panel">
+          <div class="calendar-nav"><button id="previous-month" type="button" aria-label="上个月">‹</button><strong id="calendar-month"></strong><button id="next-month" type="button" aria-label="下个月">›</button></div>
+          <div class="calendar-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+          <div id="calendar-days" class="calendar-days"></div>
+          <div class="calendar-footer"><button id="date-today" type="button">今天</button><button id="date-all" type="button">全部日期</button><span>● 有录音</span></div>
+        </div>
+      </details>
+    </div>
+    <label>时长<select id="filter-duration">
+      <option value="all">全部时长</option>
+      <option value="short">1 分钟以内</option>
+      <option value="medium">1–10 分钟</option>
+      <option value="long">10–20 分钟</option>
+      <option value="extended">20 分钟及以上</option>
+    </select></label>
+    <div class="batch-controls"><label><input type="checkbox" id="select-all"> 全选</label><span id="selection-count">已选 0 项</span><button id="delete-selected" type="button" disabled>删除所选</button></div>
+  </section>
+  <p id="recording-empty">暂无录音</p>
+  <ul id="recording-files"></ul>
+</main>
+<script type="module" src="recordings.mjs"></script>
+</body>
+</html>

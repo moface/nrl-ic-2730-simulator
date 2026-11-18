@@ -284,6 +284,9 @@ class LiveUdpTests(unittest.TestCase):
                 until(lambda: live.snapshot['meter'] == [6, 3])
                 radio.sendto(host.packet(6, bytes.fromhex('fe0d00fd')), address)
                 until(lambda: live.snapshot['meter'] == [0, 3])
+                self.assertIsNotNone(live.request('volume-left', 74))
+                # Exercise microphone and PTT transport after synchronization.
+                live.dial_counts = [0, 0]
                 for action, level, expected in (
                     ('volume-left', 74, 'fe124afd'), ('volume-right', 74, 'fe134afd'),
                 ):

@@ -6,6 +6,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from .nrl_endpoint import NrlEndpoint
+from .recording import receive_frequencies
 from .lcd import apply_patch, decode_patch, text_cells, frequency_candidate
 
 LEASE = 0.35
@@ -184,6 +185,161 @@ class WakeHandshake:
         return None
 
 
+class DialSync:
+    """Keep the worker receiving audio and display packets during calibration."""
+
+    def __init__(self, cells, now):
+        self.cells = cells
+        self.original = [text_cells(cells, offset) for offset in (3, 17)]
+        if (any(not frequency_candidate(raw) for raw in self.original) or
+                cells[31] is None or cells[31] & 8 or
+                any(cells[i] is None or cells[i + 1] is None for i in (14, 28))):
+            raise ValueError('请退出菜单、扫描或频率输入，并解除锁定后再同步')
+        self.flags = [(cells[i], cells[i + 1] & ~0x40) for i in (14, 28)]
+        if sum(bool(cells[i] & 128) for i in (14, 28)) != 1:
+            raise ValueError('等待完整的 MAIN 回显后再同步')
+        for side, raw in enumerate(self.original):
+            if raw[6] not in 'O0257 ' or not (
+                    raw[7:10].isdigit() if self.flags[side][1] & 2 else raw[7:10] == '   '):
+                raise ValueError('请停止扫描、退出菜单和频率输入后再同步')
+        self.counts = [None, None]
+        self.phase = '准备同步'
+        self.error = None
+        self.done = False
+        self.cancelled = False
+        self.deadline = now + 180
+        self.next_at = now + .4
+        self.steps = self.calibrate()
+
+    def raw(self, side):
+        return text_cells(self.cells, (3, 17)[side])
+
+    @staticmethod
+    def frequency(raw):
+        if not frequency_candidate(raw) or raw[6] not in 'O0257 ':
+            raise ValueError('频率回显不完整，同步已停止')
+        return int(raw[:6].replace('O', '0')) * 1000 + {'2': 250, '5': 500, '7': 750}.get(raw[6], 0)
+
+    def write(self, side, count):
+        self.counts[side] = count & 255
+        yield encode_control_bytes(0x10 + side, (count & 255,)), .7
+        return self.raw(side)
+
+    def key(self, value):
+        offset, mask = KEYS[value]
+        yield bytes((254, offset, mask, 253)), .18
+        yield bytes((254, offset, 0, 253)), .5
+
+    def restore(self, side, step):
+        target = self.original[side]
+        if self.raw(side) == target:
+            return
+        self.phase = ('左侧', '右侧')[side] + '恢复原频率／信道'
+        if self.flags[side][1] & 2:
+            current = self.raw(side)
+            if not current[7:10].isdigit() or not target[7:10].isdigit():
+                raise ValueError('信道回显无效，无法确认恢复位置')
+            delta = int(target[7:10]) - int(current[7:10])
+            direction = 1 if (delta > 0 and delta < 500) or delta < -500 else -1
+            for _ in range(64):
+                yield from self.write(side, self.counts[side] + direction)
+                if self.raw(side) == target:
+                    return
+        elif target[6] in 'O0 ':
+            main = next((i for i, offset in enumerate((14, 28)) if self.cells[offset] & 128), None)
+            if main is None:
+                raise ValueError('MAIN 状态不完整')
+            try:
+                if main != side:
+                    yield from self.key(('left', 'right')[side] + '-main')
+                    if not self.cells[(14, 28)[side]] & 128:
+                        raise ValueError('MAIN 切换未确认')
+                for digit in target[:6].replace('O', '0'):
+                    code = HM207_KEYS[digit]
+                    for delay, b, c in ((.065, 12, 72), (.095, 12, 8), (.35, 4, 8)):
+                        yield bytes((254, 22, b, c, code, 253)), delay
+                # Six digits complete frequency entry automatically.
+                if self.raw(side) != target:
+                    raise ValueError('键盘恢复频率未确认')
+            finally:
+                if main != side:
+                    yield from self.key(('left', 'right')[main] + '-main')
+            return
+        elif step:
+            for _ in range(8):
+                difference = self.frequency(target) - self.frequency(self.raw(side))
+                if difference == 0 and self.raw(side) == target:
+                    return
+                if difference % step:
+                    raise ValueError('尾频与步进不匹配，无法确认恢复')
+                change = max(-64, min(64, difference // step))
+                yield from self.write(side, self.counts[side] + change)
+            if self.raw(side) == target:
+                return
+        raise ValueError('未确认原频率／信道已恢复，请核对屏幕后操作')
+
+    def calibrate(self):
+        if [self.raw(i) for i in (0, 1)] != self.original:
+            raise ValueError('屏幕正在变化，请先停止扫描再同步')
+        for side in (0, 1):
+            self.phase = ('左侧', '右侧')[side] + '验证计数'
+            step = None
+            try:
+                anchor = yield from self.write(side, 128)
+                up = yield from self.write(side, 129)
+                if up == anchor:
+                    raise ValueError('未收到单格调谐回显，请检查网络')
+                if not self.flags[side][1] & 2:
+                    step = self.frequency(up) - self.frequency(anchor)
+                    if not 0 < step <= 100000:
+                        raise ValueError('调谐步进回显异常')
+                back = yield from self.write(side, 128)
+                if back != anchor:
+                    raise ValueError('正反调谐回显不一致')
+                yield from self.restore(side, step)
+                # Microphone entry must preserve the established baseline.
+                self.phase = ('左侧', '右侧')[side] + '确认恢复'
+                count = self.counts[side]
+                yield from self.write(side, count)
+                if self.raw(side) != self.original[side]:
+                    raise ValueError('恢复频率后计数发生变化')
+                yield from self.write(side, count + 1)
+                yield from self.write(side, count)
+                if self.raw(side) != self.original[side]:
+                    raise ValueError('恢复后的单格验证失败')
+            finally:
+                if self.counts[side] is not None and not self.cancelled:
+                    yield from self.restore(side, step)
+        if (self.original != [self.raw(i) for i in (0, 1)] or
+                self.flags != [(self.cells[i], self.cells[i + 1] & ~0x40) for i in (14, 28)]):
+            raise ValueError('原工作状态发生变化，请核对屏幕')
+        self.phase = '同步完成'
+
+    def cancel(self):
+        self.cancelled = True
+        self.done = True
+        self.steps.close()
+
+    def tick(self, now, send, online, fresh, transmitting):
+        if self.done:
+            return
+        if not online or not fresh or transmitting or now > self.deadline:
+            self.error = '同步中断，请检查连接并核对原频率／信道'
+            self.cancel()
+            return
+        if now < self.next_at:
+            return
+        try:
+            payload, delay = next(self.steps)
+            send(6, payload)
+            self.next_at = now + delay
+        except StopIteration:
+            self.done = True
+        except (OSError, ValueError) as error:
+            self.error = str(error)
+            self.done = True
+
+
 class Ptt:
     def __init__(self, send, tx_limit=TX_LIMIT):
         self.send = send
@@ -288,11 +444,12 @@ class AudioListeners:
 
 
 class LiveHead:
-    def __init__(self, address, allow_tx=False, *, identity, host_ssid, tx_limit=TX_LIMIT):
+    def __init__(self, address, allow_tx=False, *, identity, host_ssid, tx_limit=TX_LIMIT, recorder=None):
         self.address = address
         self.identity = identity
         self.host_ssid = host_ssid
         self.tx_limit = tx_limit
+        self.recorder = recorder
         self.allow_tx = allow_tx
         self.requests = Queue(maxsize=16)
         self.audio = AudioListeners()
@@ -300,11 +457,39 @@ class LiveHead:
         self.volume_targets = {}
         self.sql_targets = {}
         self.dial_counts = None
+        self.dial_sync = None
+        self.dial_sync_result = None
+        self.dial_sync_wait = None
+        self.auto_sync_candidate = None
         self.wake = None
         self.wake_result = None
         self.snapshot = empty_snapshot(allow_tx)
         self.worker = Thread(target=self.run, daemon=True)
         self.worker.start()
+
+    def auto_sync(self, cells, now, eligible):
+        self.dial_sync_wait = None
+        if self.dial_counts is not None or self.dial_sync is not None or self.dial_sync_result is not None:
+            self.auto_sync_candidate = None
+            return
+        self.dial_sync_wait = '等待机身稳定回显'
+        if not eligible:
+            self.auto_sync_candidate = None
+            return
+        try:
+            candidate = DialSync(cells, now)
+        except ValueError as error:
+            self.dial_sync_wait = str(error)
+            self.auto_sync_candidate = None
+            return
+        signature = (tuple(candidate.original), tuple(candidate.flags))
+        if self.auto_sync_candidate is None or self.auto_sync_candidate[0] != signature:
+            self.auto_sync_candidate = (signature, now)
+            return
+        if now - self.auto_sync_candidate[1] >= .8:
+            self.dial_sync = candidate
+            self.dial_sync_wait = None
+            self.auto_sync_candidate = None
 
     def request(self, action, value):
         reply = Queue(maxsize=1)
@@ -332,6 +517,10 @@ class LiveHead:
                 except OSError:
                     pass
                 ptt.close()
+                if self.dial_sync is not None:
+                    self.dial_sync.cancel()
+                if self.recorder:
+                    self.recorder.submit(())
 
     def loop(self, endpoint, ptt):
         next_beat = next_display_poll = last_display = last_host = 0
@@ -343,6 +532,7 @@ class LiveHead:
         tx_seen = [0., 0.]
         while not self.stop_event.is_set():
             now = monotonic()
+            packet = None
             try:
                 if ptt.owner and (not endpoint.online or now - last_host >= HOST_FRESH_TIMEOUT):
                     ptt.stop(ptt.owner, now)
@@ -353,7 +543,7 @@ class LiveHead:
                 if not endpoint.online:
                     synchronized_session = False
                     self.dial_counts = None
-                elif not synchronized_session and not scheduled and self.wake is None and not ptt.owner and not ptt.releases:
+                elif not synchronized_session and not scheduled and self.wake is None and self.dial_sync is None and not ptt.owner and not ptt.releases:
                     endpoint.send(6, WakeHandshake.PROBE)
                     synchronized_session = True
                 elif (was_on and now >= next_display_poll and now - last_host >= DISPLAY_POLL_INTERVAL
@@ -421,6 +611,19 @@ class LiveHead:
                 self.sql_targets.clear()
                 self.dial_counts = None
                 cells[0x1f] = None
+                self.dial_sync_result = None
+                self.auto_sync_candidate = None
+            self.auto_sync(cells, now, endpoint.online and power == 'on' and host_fresh and
+                           not scheduled and not pending_power and self.wake is None and
+                           not ptt.owner and not ptt.releases and
+                           not any(cells[i] is not None and cells[i] & 64 for i in (14, 28)))
+            if self.dial_sync is not None:
+                self.dial_sync.tick(now, endpoint.send, endpoint.online, host_fresh and power == 'on',
+                                    bool(ptt.owner) or any(cells[i] is not None and cells[i] & 64 for i in (14, 28)))
+                if self.dial_sync.done:
+                    self.dial_sync_result = self.dial_sync.error or 'ok'
+                    self.dial_counts = None if self.dial_sync.error else self.dial_sync.counts.copy()
+                    self.dial_sync = None
             meter_bytes = [cells[offset:offset + 3] if host_fresh and power == 'on' else None
                            for offset in (0x0d, 0x1b)]
             meter = [METER_LEVELS.get(cells[offset]) if host_fresh and power != 'off' else None
@@ -432,13 +635,20 @@ class LiveHead:
                 for side, labels in enumerate(flags):
                     if now - tx_seen[side] < .35 and 'TX' not in labels:
                         labels.append('TX')
+            if self.recorder and self.recorder.enabled:
+                frequencies = receive_frequencies(cells) if host_fresh and power == 'on' and not ptt.owner else ()
+                audio = packet.payload if packet and packet.kind == 1 and not ptt.owner else None
+                if audio is not None and all(code in (0x55, 0xd5) for code in audio):
+                    audio = None
+                self.recorder.submit(frequencies, audio)
             lock_bits = cells[0x1f] if endpoint.online and power == 'on' else None
             locked = bool(lock_bits & 0x08) if lock_bits is not None else None
             self.snapshot = {'online': endpoint.online, 'lcd': lcd, 'power': power,
                              'meter': meter, 'meter_bytes': meter_bytes, 'flags': flags, 'locked': locked, 'dial_ready': self.dial_counts is not None, 'volume_targets': self.volume_targets.copy(),
                              'sql_targets': self.sql_targets.copy(),
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,
-                             'busy': bool(scheduled or pending_power or self.wake), 'tx': bool(ptt.owner),
+                             'dial_sync_phase': (self.dial_sync.phase if self.dial_sync else self.dial_sync_wait) if power == 'on' else None, 'dial_sync_result': self.dial_sync_result,
+                             'busy': bool(scheduled or pending_power or self.wake or self.dial_sync), 'tx': bool(ptt.owner),
                              'host_fresh': host_fresh, 'tx_enabled': self.allow_tx,
                              'tx_releasing': bool(ptt.releases), 'tx_session': ptt.session_id}
             try:
@@ -448,9 +658,23 @@ class LiveHead:
             try:
                 if now - queued > .25 and action != 'tx-stop':
                     raise ValueError('操作已过期')
-                if (pending_power or self.wake is not None) and action != 'tx-stop':
-                    raise ValueError('等待机身电源回传')
-                self.act(action, value, now, endpoint, ptt, scheduled, power, host_fresh)
+                if (pending_power or self.wake is not None or self.dial_sync is not None) and action != 'tx-stop':
+                    raise ValueError('正在同步调谐计数' if self.dial_sync else '等待机身电源回传')
+                unlocking = action == 'key-hold' and value == 'menu' and bool(cells[31] is not None and cells[31] & 8)
+                exiting = action == 'mic' and value == 'clr'
+                if power == 'on' and self.dial_counts is None and action not in (
+                        'power', 'power-on-levels', 'dial-sync', 'tx-stop') and not (unlocking or exiting):
+                    raise ValueError('正在等待调谐同步，恢复原频率／信道和 MAIN 后才能操作')
+                if action == 'dial-sync':
+                    if (value != 'start' or power != 'on' or not endpoint.online or not host_fresh or
+                            scheduled or ptt.owner or ptt.releases or
+                            any(cells[i] is not None and cells[i] & 64 for i in (14, 28))):
+                        raise ValueError('机身正在操作或状态未同步，请稍后再同步旋钮')
+                    self.dial_sync = DialSync(cells, now)
+                    self.dial_counts = None
+                    self.dial_sync_result = None
+                else:
+                    self.act(action, value, now, endpoint, ptt, scheduled, power, host_fresh)
                 if action == 'power' and value in ('off', 'recover-off') and scheduled:
                     pending_power = ('off', now + 10)
                 reply.put_nowait(None)

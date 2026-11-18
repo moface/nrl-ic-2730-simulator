@@ -1,0 +1,52 @@
+.recordings{max-width:1120px;padding:32px 20px 48px}
+.recordings a{color:#c7d79c}
+.recordings h1{margin:16px 0}
+.recordings h2{margin-top:28px;font-size:18px}
+.recording-controls,.recordings li{border:1px solid #3f4940;border-radius:8px;padding:12px 16px;background:#202423}
+.recording-controls{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.recording-controls p{margin:0}
+.recording-controls button{border:1px solid #829166;border-radius:6px;background:#c7d79c;color:#22291d;padding:8px 12px}
+.recording-controls button[aria-pressed=true]{background:#eaa58a;color:#341c15}
+.recording-controls button:disabled{opacity:.6}
+#recording-files{display:grid;gap:8px;list-style:none;padding:0}
+.recordings li{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);align-items:center;gap:16px;padding:6px 12px;border-radius:5px}
+.recordings audio{width:100%;min-width:0;flex:1 1 0;height:32px}
+.recording-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;min-width:0}
+.recording-duration{color:#c7d0c9;font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.recording-menu{position:relative;flex-shrink:0}
+.recording-menu summary{list-style:none;cursor:pointer;border:1px solid #526050;border-radius:5px;padding:4px 9px}
+.recording-menu summary::-webkit-details-marker{display:none}
+.recording-menu-items{position:absolute;right:0;top:calc(100% + 4px);z-index:2;padding:4px;background:#262b27;border:1px solid #526050;border-radius:5px;min-width:140px;box-shadow:0 5px 16px #0005}
+.recording-menu-items button{display:block;width:100%;text-align:left;white-space:nowrap;padding:7px 10px;color:#dce4d7;background:transparent;border:0;border-radius:3px;cursor:pointer}
+.recording-menu-items button:last-child{color:#ffb5ae}
+.recording-menu-items button:hover{background:#384138}
+.recording-filters{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:16px 0}
+.recording-filters label{display:flex;align-items:center;gap:8px;font-size:14px}
+.recording-filters select{padding:7px 10px;color:#dce4d7;background:#232a25;border:1px solid #526050;border-radius:5px;font:inherit;color-scheme:dark}
+.date-filter{display:flex;align-items:center;gap:8px;font-size:14px}
+#date-picker{position:relative}
+#date-summary{cursor:pointer;padding:7px 10px;border:1px solid #526050;border-radius:5px;background:#232a25}
+.calendar-panel{position:absolute;z-index:3;top:calc(100% + 5px);left:0;width:280px;padding:12px;background:#232a25;border:1px solid #526050;border-radius:8px;box-shadow:0 8px 24px #0007}
+.calendar-nav,.calendar-footer{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.calendar-week,.calendar-days{display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center;margin:8px 0}
+.calendar-panel button{color:#dce4d7;background:transparent;border:1px solid transparent;border-radius:5px;padding:6px;cursor:pointer}
+.calendar-days button.has-recordings{background:#3b5134;color:#d7eeac;font-weight:700;border-color:#7e9858}
+.calendar-days button[aria-pressed=true]{outline:2px solid #d7eeac}
+.calendar-panel button:hover{border-color:#9dac8e}
+.calendar-footer{font-size:12px}
+.calendar-footer span{color:#c7d79c}
+.batch-controls{display:flex;align-items:center;gap:10px;margin-inline-start:auto;font-size:13px;white-space:nowrap}
+.batch-controls label{display:flex;align-items:center;gap:6px}
+.batch-controls button{padding:7px 12px;color:#ffc5bb;background:#472d29;border:1px solid #9f6559;border-radius:5px}
+.batch-controls button:disabled{opacity:.4}
+.recording-check{accent-color:#c7d79c}
+.recording-filename{display:flex;align-items:center;gap:10px;min-width:0;font-size:13px;cursor:pointer}
+.recording-filename span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recording-check,.batch-controls input{width:15px;height:15px;flex:0 0 15px;margin:0;accent-color:#c7d79c}
+#selection-count{font-size:12px;color:#aab8ac}
+@media(max-width:700px){
+  .recordings{padding:20px 12px 32px}
+  .recordings li{grid-template-columns:minmax(0,1fr);gap:5px;padding:8px 10px}
+  .recording-actions{justify-content:flex-end}
+  .batch-controls{margin-inline-start:auto}
+}

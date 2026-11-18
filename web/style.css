@@ -210,3 +210,10 @@ body[data-panel-mode="live"] .mic-feedback{display:none}
   font-weight:700;
   line-height:1.5;
 }
+
+.ptt-status{max-width:18rem;font-size:11px;color:#c4ccc4;overflow-wrap:anywhere}
+.ptt-status-warning{color:#f3cf82}
+#ptt[aria-disabled="true"],#micPtt[aria-disabled="true"]{opacity:.65;cursor:not-allowed}
+
+.sync-radio{padding:5px 10px;border:1px solid #d4b565;border-radius:5px;color:#f2dcab;background:#443720;white-space:nowrap;cursor:pointer}
+.sync-radio:disabled{opacity:.55;cursor:wait}
