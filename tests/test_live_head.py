@@ -399,6 +399,11 @@ class LiveUdpTests(unittest.TestCase):
                 received = []
                 while len(received) < 5:
                     packet = decode_packet(radio.recv(2048))
+                    if packet.kind == 2:
+                        # Heartbeats may interleave while the microphone lease
+                        # expires, especially on slower Windows runners.
+                        radio.sendto(reply.packet(3), address)
+                        continue
                     if packet.kind == 6 and packet.payload == WakeHandshake.POLL:
                         self.assertEqual(packet.status, 4)
                         continue
