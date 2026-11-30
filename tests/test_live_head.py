@@ -2,7 +2,7 @@ import unittest
 from collections import deque
 from unittest.mock import Mock
 
-from softhead.live_head import LEASE, PRESS, RELEASE, TX_LIMIT, LiveHead, Ptt, STARTUP_PANEL, WakeHandshake, band_flags
+from softhead.live_head import LEASE, PRESS, RELEASE, TX_LIMIT, LiveHead, Ptt, STARTUP_PANEL, WakeHandshake, ConnectionPowerQuery, band_flags
 from softhead.lcd import decode_patch
 
 
@@ -58,6 +58,23 @@ class PanelCommandTests(unittest.TestCase):
         self.action('key-hold', 'right-mr')
         self.endpoint.send_control.assert_called_with(bytes.fromhex('fe0f04fd'))
         self.assertEqual(self.scheduled.popleft(), (11.2, bytes.fromhex('fe0f00fd')))
+
+    def test_safe_shutdown_rechecks_off_and_blocks_duplicate_power_toggle(self):
+        self.head.last_power_off = None
+        self.head.power_readback_revision = 1
+        self.head.act('power-off-safe', 'off', 10, self.endpoint, self.ptt, self.scheduled, 'off', True)
+        self.assertFalse(self.scheduled)
+        self.action('power', 'off')
+        self.assertEqual(len(self.scheduled), 2)
+        self.scheduled.clear()
+        with self.assertRaisesRegex(ValueError, '未重复'):
+            self.head.act('power-off-safe', 'off', 12, self.endpoint, self.ptt, self.scheduled, 'on', True)
+        self.assertFalse(self.scheduled)
+        # A new complete on readback authorizes a later user-confirmed shutdown.
+        self.head.power_readback_revision += 1
+        self.head.act('power-off-safe', 'off', 13, self.endpoint, self.ptt, self.scheduled, 'on', True)
+        self.assertEqual(len(self.scheduled), 2)
+
 
 
 class WakeHandshakeTests(unittest.TestCase):
@@ -115,6 +132,27 @@ class WakeHandshakeTests(unittest.TestCase):
         self.assertEqual(self.sent().count(STARTUP_PANEL), 1)
 
 
+class ConnectionPowerQueryTests(unittest.TestCase):
+    def test_read_only_bounded_retries_and_late_confirmation(self):
+        query = ConnectionPowerQuery()
+        sent = []
+        for now in (10, 10.3, 10.81, 11.62, 12.43, 13.5, 15):
+            query.tick(now, lambda *packet: sent.append(packet))
+        self.assertEqual(sent, [(6, WakeHandshake.POLL)] * 4)
+        self.assertEqual(query.phase, 'timeout')
+        query.observe('on', 9)
+        self.assertEqual(query.phase, 'timeout')
+        query.observe('unknown', 15)
+        self.assertEqual(query.phase, 'timeout')
+        query.observe('off', 15)
+        self.assertEqual(query.phase, 'confirmed')
+        query.tick(16, lambda *packet: sent.append(packet))
+        self.assertEqual(len(sent), 4)
+        query.reset()
+        self.assertEqual(query.phase, 'waiting-network')
+        self.assertIsNone(query.started)
+
+
 class PttTests(unittest.TestCase):
     def setUp(self):
         self.sent = []
@@ -151,12 +189,13 @@ class PttTests(unittest.TestCase):
         self.ptt.feed('second', [bytes(100)], .25)
         self.ptt.tick(.25)
         self.assertEqual(self.sent, [*PRESS, *RELEASE, *PRESS, (1, bytes(100), 4)])
-        self.ptt.tick(.61)
-        self.ptt.tick(2.1)
+        self.ptt.tick(.25 + LEASE)
+        self.ptt.tick(.25 + LEASE + 1.5)
         self.assertEqual(self.sent[-12:], list(RELEASE) * 6)
 
     def test_continuous_mic_hits_hard_limit(self):
         self.ptt.start('a', 0)
+        self.ptt.confirmed = True
         for i in range(1, TX_LIMIT * 10):
             self.ptt.feed('a', [bytes(100)], i / 10)
         self.assertEqual(self.ptt.owner, 'a')
@@ -164,6 +203,39 @@ class PttTests(unittest.TestCase):
         self.assertIsNone(self.ptt.owner)
         self.assertEqual(self.sent[-2:], list(RELEASE))
         self.assertFalse(self.ptt.audio)
+
+    def test_mobile_upload_jitter_and_explicit_release(self):
+        from unittest.mock import patch
+        with patch('softhead.live_head.LEASE', .35):
+            old = Ptt(lambda *packet: None)
+            old.start('mobile', 0)
+            with self.assertRaisesRegex(ValueError, '音频上传中断'):
+                old.feed('mobile', [bytes(100)], .45)
+        self.ptt.start('mobile', 0)
+        for now in (.45, .95, 1.5, 2.05):
+            self.ptt.feed('mobile', [bytes(100)], now)
+            self.assertEqual(self.ptt.owner, 'mobile')
+        self.ptt.stop('mobile', 2.06)
+        self.assertIsNone(self.ptt.owner)
+        self.assertEqual(self.sent[-2:], list(RELEASE))
+        with self.assertRaisesRegex(ValueError, 'PTT 已释放'):
+            self.ptt.feed('mobile', [bytes(100)], 2.07)
+
+    def test_missing_audio_still_expires_and_reports_reason(self):
+        self.ptt.start('mobile', 0)
+        self.ptt.confirmed = True
+        self.ptt.feed('mobile', [bytes(100)], .5)
+        self.ptt.tick(.5 + LEASE)
+        self.assertIsNone(self.ptt.owner)
+        with self.assertRaisesRegex(ValueError, '音频上传中断超过 1.2 秒'):
+            self.ptt.feed('mobile', [bytes(100)], .5 + LEASE + .01)
+
+    def test_tx_confirmation_does_not_carry_to_next_press(self):
+        self.ptt.start('first', 0)
+        self.ptt.confirmed = True
+        self.ptt.stop('first', .1)
+        self.ptt.start('second', .2)
+        self.assertFalse(self.ptt.confirmed)
 
     def test_release_attempts_both_packet_types_on_failure(self):
         def flaky(*packet):
@@ -206,7 +278,7 @@ class LiveUdpTests(unittest.TestCase):
                 radio.sendto(Identity('N0CALL', 3).packet(3), address)
                 host = Identity('N0CALL', 0)
                 radio.sendto(host.packet(6, bytes.fromhex('fe000000002020202020202020202000000000202020202020202020200000000000fd')), address)
-                self.assertEqual(decode_packet(radio.recv(2048)).payload, WakeHandshake.PROBE)
+                self.assertEqual(decode_packet(radio.recv(2048)).payload, WakeHandshake.POLL)
                 deadline = monotonic() + 1
                 while live.snapshot['power'] != 'off' and monotonic() < deadline:
                     sleep(.005)
@@ -274,7 +346,7 @@ class LiveUdpTests(unittest.TestCase):
                 for listener in listeners:
                     self.assertEqual(listener.get(timeout=1), bytes([0x55]) * 100)
                 sync = decode_packet(radio.recv(2048))
-                self.assertEqual((sync.kind, sync.payload), (6, bytes.fromhex('fef0fd')))
+                self.assertEqual((sync.kind, sync.payload), (6, WakeHandshake.POLL))
                 self.assertEqual(live.snapshot['meter'], [6, 0])
                 self.assertEqual(live.snapshot['flags'], [['MAIN', 'DUP−', 'T', 'BUSY', 'MR'], ['MR']])
                 radio.sendto(host.packet(6, bytes.fromhex('fe1c86a0fd')), address)
@@ -284,8 +356,10 @@ class LiveUdpTests(unittest.TestCase):
                 until(lambda: live.snapshot['meter'] == [6, 3])
                 radio.sendto(host.packet(6, bytes.fromhex('fe0d00fd')), address)
                 until(lambda: live.snapshot['meter'] == [0, 3])
-                self.assertIsNotNone(live.request('volume-left', 74))
-                # Exercise microphone and PTT transport after synchronization.
+                self.assertIsNotNone(live.request('dial', 'left-up'))
+                self.assertIsNone(live.request('volume-left', 74))
+                self.assertEqual(decode_packet(radio.recv(2048)).payload.hex(), 'fe124afd')
+                # Dial counts do not gate independent volume, microphone or PTT transport.
                 live.dial_counts = [0, 0]
                 for action, level, expected in (
                     ('volume-left', 74, 'fe124afd'), ('volume-right', 74, 'fe134afd'),
@@ -323,8 +397,11 @@ class LiveUdpTests(unittest.TestCase):
                 self.assertIsNone(live.request('tx-start', 'one'))
                 self.assertIsNone(live.request('tx-audio', ('one', [bytes([0xd5]) * 100])))
                 received = []
-                for _ in range(5):
+                while len(received) < 5:
                     packet = decode_packet(radio.recv(2048))
+                    if packet.kind == 6 and packet.payload == WakeHandshake.POLL:
+                        self.assertEqual(packet.status, 4)
+                        continue
                     received.append((packet.kind, packet.payload, packet.status))
                 self.assertEqual(received, [*PRESS, (1, bytes([0xd5]) * 100, 4), *RELEASE])
                 until(lambda: not live.snapshot['tx'])
@@ -352,3 +429,114 @@ class LiveUdpTests(unittest.TestCase):
                 self.assertIsNone(live.request('tx-stop', 'three'))
             finally:
                 live.close()
+
+    def test_transmit_queries_quiet_host_and_still_stops_if_host_disappears(self):
+        from socket import socket, AF_INET, SOCK_DGRAM, timeout
+        from time import monotonic, sleep
+        from softhead.nrl_endpoint import Identity
+        from softhead.protocol import decode_packet
+        for mode in ('query-answer', 'no-answer', 'one-tx-feedback'):
+            answer_polls = mode == 'query-answer'
+            should_hold = mode != 'no-answer'
+            with self.subTest(mode=mode), socket(AF_INET, SOCK_DGRAM) as radio:
+                radio.bind(('127.0.0.1', 0))
+                radio.settimeout(1)
+                panel, host = Identity('N0CALL', 3), Identity('N0CALL', 0)
+                live = LiveHead(radio.getsockname(), allow_tx=True, identity=panel, host_ssid=0)
+                try:
+                    _, address = radio.recvfrom(2048)
+                    radio.sendto(panel.packet(3), address)
+                    lcd = bytes.fromhex('fe0000000434333834354f4f3030323ff4424034333833314f4f3030380000024000fd')
+                    radio.sendto(host.packet(6, lcd), address)
+                    deadline = monotonic() + 1
+                    while live.snapshot['power'] != 'on' and monotonic() < deadline:
+                        sleep(.005)
+                    # Consume the connection inquiry before measuring TX-only polls.
+                    radio.settimeout(.01)
+                    while True:
+                        try:
+                            initial = decode_packet(radio.recv(2048))
+                        except timeout:
+                            break
+                        if initial.kind == 6:
+                            self.assertEqual((initial.payload, initial.status), (WakeHandshake.POLL, 0))
+                    self.assertIsNone(live.request('tx-start', 'mobile'))
+                    if mode == 'one-tx-feedback':
+                        radio.sendto(host.packet(6, bytes.fromhex('fe0ec0fd')), address)
+                    elif mode == 'no-answer':
+                        # A meter patch must not confirm TX from a cached TX bit.
+                        radio.sendto(host.packet(6, bytes.fromhex('fe0d03fd')), address)
+                    radio.settimeout(.01)
+                    start = monotonic()
+                    next_audio = start
+                    polls = []
+                    while monotonic() - start < 3.5:
+                        now = monotonic()
+                        if now >= next_audio:
+                            result = live.request('tx-audio', ('mobile', [bytes(100)]))
+                            if should_hold:
+                                self.assertIsNone(result)
+                            next_audio = now + .2
+                        try:
+                            packet = decode_packet(radio.recv(2048))
+                        except timeout:
+                            continue
+                        if packet.kind == 2:
+                            radio.sendto(panel.packet(3), address)
+                        elif packet.kind == 6 and packet.payload == WakeHandshake.POLL:
+                            polls.append(packet.status)
+                            if answer_polls:
+                                radio.sendto(host.packet(6, lcd), address)
+                    self.assertEqual(len(polls), 0 if mode == 'one-tx-feedback' else 1 if answer_polls else 2)
+                    self.assertTrue(all(status == 4 for status in polls))
+                    self.assertEqual(live.snapshot['tx'], should_hold)
+                    self.assertEqual(live.snapshot['tx_confirmed'], should_hold)
+                    if should_hold:
+                        self.assertIsNone(live.request('tx-stop', 'mobile'))
+                    else:
+                        self.assertEqual(live.snapshot['tx_end_reason'], 'host-feedback-timeout')
+                        self.assertIn('机身回传超过 3 秒', live.request('tx-audio', ('mobile', [bytes(100)])))
+                finally:
+                    live.close()
+
+    def test_new_connection_inquires_without_power_key_or_startup_panel(self):
+        from socket import socket, AF_INET, SOCK_DGRAM, timeout
+        from time import monotonic, sleep
+        from softhead.nrl_endpoint import Identity
+        from softhead.protocol import decode_packet
+        for mode in ('on', 'off', 'menu', 'no-answer'):
+            with self.subTest(mode=mode), socket(AF_INET, SOCK_DGRAM) as radio:
+                radio.bind(('127.0.0.1', 0))
+                radio.settimeout(1)
+                panel, host = Identity('N0CALL', 3), Identity('N0CALL', 0)
+                live = LiveHead(radio.getsockname(), identity=panel, host_ssid=0)
+                try:
+                    _, address = radio.recvfrom(2048)
+                    radio.sendto(panel.packet(3), address)
+                    packet = decode_packet(radio.recv(2048))
+                    self.assertEqual((packet.kind, packet.payload), (6, WakeHandshake.POLL))
+                    if mode != 'no-answer':
+                        cells = bytearray(32)
+                        cells[3:13] = b' ' * 10 if mode == 'off' else b'MENU      ' if mode == 'menu' else b'43831OO   '
+                        cells[17:27] = b' ' * 10 if mode == 'off' else b'TONE      ' if mode == 'menu' else b'119OOOOO11'
+                        radio.sendto(host.packet(6, bytes([0xfe, 0]) + cells + b'\xfd'), address)
+                    deadline = monotonic() + (4 if mode == 'no-answer' else .4)
+                    sent = [packet.payload]
+                    radio.settimeout(.01)
+                    while monotonic() < deadline:
+                        try:
+                            packet = decode_packet(radio.recv(2048))
+                        except timeout:
+                            continue
+                        if packet.kind == 2:
+                            radio.sendto(panel.packet(3), address)
+                        elif packet.kind == 6:
+                            sent.append(packet.payload)
+                    self.assertTrue(all(data == WakeHandshake.POLL for data in sent))
+                    self.assertFalse(live.snapshot['dial_ready'])
+                    self.assertEqual(live.snapshot['power'], 'unknown' if mode == 'no-answer' else 'off' if mode == 'off' else 'on')
+                    self.assertEqual(live.snapshot['power_query'], 'timeout' if mode == 'no-answer' else 'confirmed')
+                    if mode == 'no-answer':
+                        self.assertEqual(len(sent), 4)
+                finally:
+                    live.close()

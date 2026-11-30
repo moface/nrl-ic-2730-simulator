@@ -8,7 +8,7 @@ port = 8787
 # allowed_hosts = ["radio.lan:8787"] # Optional unauthenticated private LAN HTTP.
 
 [auth]
-username = "softhead"
+# username 已无需填写；旧字段保留兼容，登录仅校验密码。
 # password_file = "web-password.txt" # Required for HTTPS unless password is set.
 
 [nrl]
@@ -26,3 +26,8 @@ hardware_panel_ssids = [1]
 allow_tx = false
 tx_limit_seconds = 60
 offline_idle_seconds = 300
+
+
+[operator_auth]
+# 简版主控端独立密码，默认 by1bj。至少 5 位；建议使用密码文件。
+# password_file = "operator-password.txt"

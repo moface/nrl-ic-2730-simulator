@@ -7,6 +7,7 @@ import time
 
 from .protocol import decode_packet
 from .lcd import decode_patch
+from .network import DNS_CACHE, DNS_TTL
 
 
 @dataclass(frozen=True)
@@ -45,10 +46,16 @@ class NrlEndpoint:
         self.identity = identity
         self.host_ssid = host_ssid
         self.last_reply = None
+        self.address = address
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            self.socket.connect(address)
+            targets = DNS_CACHE.resolve(*address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
+            if not targets:
+                raise OSError('NRL server has no IPv4 address')
+            self.target = targets[0][4]
+            self.socket.connect(self.target)
             self.socket.settimeout(0.25)
+            self.last_dns_check = time.monotonic()
         except BaseException:
             self.socket.close()
             raise
@@ -64,10 +71,26 @@ class NrlEndpoint:
         return self.last_reply is not None and time.monotonic() - self.last_reply < 6
 
     def heartbeat(self, status=0):
+        now = time.monotonic()
+        interval = DNS_TTL if self.online else 6
+        if now - self.last_dns_check >= interval:
+            self.last_dns_check = now
+            if not self.online:
+                DNS_CACHE.invalidate(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
+            targets = DNS_CACHE.resolve(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
+            if targets and targets[0][4] != self.target:
+                self.target = targets[0][4]
+                self.socket.connect(self.target)
+                self.last_reply = None
         self.send(2, status=status)
 
     def send(self, kind, payload=b'', status=0):
-        self.socket.send(self.identity.packet(kind, payload, status))
+        try:
+            self.socket.send(self.identity.packet(kind, payload, status))
+        except OSError:
+            DNS_CACHE.invalidate(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
+            self.last_dns_check = 0
+            raise
 
     def receive(self):
         try:

@@ -7,6 +7,9 @@ from ipaddress import ip_address
 import os
 import signal
 import json
+import mimetypes
+import sys
+from .extensions import Extension, load_extension
 from queue import Empty
 import re
 from functools import partial
@@ -17,9 +20,10 @@ import ssl
 import threading
 from time import monotonic, sleep, time
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from .network import NETWORK_CLIENT
 
-from .config import load_config, setup
+from .config import load_config, setup, operator_auth
 from .denoise import SpeexDenoise
 from .recording import RECORDING_NAME, Recorder
 from .live_head import LiveHead, PANEL_LEVELS, empty_snapshot, validate_startup_levels
@@ -27,6 +31,10 @@ from .live_head import LiveHead, PANEL_LEVELS, empty_snapshot, validate_startup_
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'web'
 SESSION_COOKIE = 'softhead_session'
+OPERATOR_COOKIE = 'softhead_operator_session'
+OPERATOR_ASSETS = {'operator.html', 'operator.css', 'operator.mjs', 'lcd-render.mjs',
+                   'operator-display.mjs', 'head-protocol.mjs', 'receive-audio.mjs', 'ptt-controls.mjs', 'mic-worklet.js'}
+OPERATOR_ACTIONS = {'activity', 'ptt-sync', 'tx-start', 'tx-stop', 'tx-audio'}
 SESSION_SECONDS = 12 * 60 * 60
 
 
@@ -39,7 +47,7 @@ def query_nrl_device(url, callsign, ssid, *, opener=None):
     body = json.dumps({'callsign': callsign, 'ssid': ssid}).encode()
     try:
         request = Request(url, data=body, headers={'Content-Type': 'application/json'})
-        with (opener or urlopen)(request, timeout=1) as response:
+        with (opener or NETWORK_CLIENT.open)(request, timeout=1) as response:
             result = json.load(response)
         if result.get('code') == 20001 and result.get('message') == '操作失败':
             return {}  # Unregistered SSID.
@@ -186,12 +194,45 @@ class LiveSession:
                 if host_online is False:
                     with self.lock:
                         return self.close_head('host-offline')
-            if not state['online'] or state['power'] == 'unknown':
+            if state['power'] == 'off':
+                with self.lock:
+                    return self.close_head('manual')
+            if not state['online']:
                 return '机身电源状态未同步，软机头保持联网'
-            if state['power'] == 'on':
+            if state['power'] in ('on', 'unknown'):
+                # A power key is a toggle. Re-read the complete display, rather
+                # than trusting the snapshot that preceded the user's shutdown.
+                revision = state.get('power_readback_revision', 0)
+                error = head.request('display-poll', 'power')
+                if error:
+                    return error
+                deadline = monotonic() + 1.5
+                while monotonic() < deadline:
+                    state = head.snapshot
+                    if self.radio_busy(state):
+                        return '机身正在操作，请等待关机回显后再脱网'
+                    if state['power'] == 'off':
+                        with self.lock:
+                            return self.close_head('manual')
+                    if state['online'] and state['power'] == 'on' and state.get('power_readback_revision', 0) > revision:
+                        break
+                    sleep(.05)
+                else:
+                    # Some firmware replies with incremental patches, not another
+                    # full LCD snapshot. An actively reporting on-state is usable
+                    # only if no unconfirmed shutdown key has intervened.
+                    state = head.snapshot
+                    if state['power'] == 'off':
+                        with self.lock:
+                            return self.close_head('manual')
+                    if not (state['online'] and state['power'] == 'on' and state.get('host_fresh') and
+                            not state.get('power_off_requested')):
+                        return '机身电源状态未同步：未确认新的回显，未发送电源指令；可等待回显或直接脱网'
+                if state.get('power_off_requested'):
+                    return '刚刚已发送关机指令，未重复发送电源指令；请等关机回显或直接脱网'
                 if not shutdown:
                     return POWER_OFF_REQUIRED
-                error = head.request('power', 'off')
+                error = head.request('power-off-safe', 'off')
                 if error:
                     return error
                 deadline = monotonic() + 11
@@ -249,8 +290,18 @@ class LiveSession:
 
 
 class PreviewServer(ThreadingHTTPServer):
+    extension = Extension()
     tls = None
     authorization = None
+
+    operator_authorization = b'by1bj'
+
+    def recording_indicator(self):
+        recorder = getattr(self, 'recorder', None)
+        return {'enabled': bool(recorder and recorder.enabled),
+                'active': bool(recorder and recorder.enabled and recorder.writing),
+                'error': bool(recorder and recorder.error)}
+
 
     def recording_status(self):
         session = self.live
@@ -300,8 +351,27 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return 'http://' + self.headers.get('Host', '')
 
     @property
+    def operator_request(self):
+        path = urlsplit(self.path).path
+        return path == '/softhead/operator.html' or path.startswith('/softhead/operator/')
+
+
+    @property
+    def session_cookie(self):
+        return OPERATOR_COOKIE if self.operator_request else SESSION_COOKIE
+
+
+    def operator_route_allowed(self):
+        if self.command == 'POST':
+            return self.route == '/live/action'
+        return self.route in ('/mock/operator.html', '/live/state', '/audio') or self.route.lstrip('/') in OPERATOR_ASSETS
+
+
+    @property
     def route(self):
         path = urlsplit(self.path).path
+        if path.startswith('/softhead/operator/'):
+            return path.removeprefix('/softhead/operator')
         if path.startswith('/softhead/debug/'):
             return path.removeprefix('/softhead/debug')
         if path.startswith('/softhead/'):
@@ -310,6 +380,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def login_destination(self):
         url = urlsplit(self.path)
+        if self.operator_request and self.route in ('/mock/operator.html', '/operator.html'):
+            return '/softhead/operator.html'
         if self.route in ('/mock/', '/mock/index.html'):
             query = parse_qs(url.query)
             if query.get('mode') == ['live']:
@@ -317,6 +389,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             if query.get('protocol') == ['1']:
                 return '/softhead/?protocol=1'
             return '/softhead/'
+        if self.route == '/mock/mobile.html':
+            return '/softhead/mobile.html'
         if self.route == '/mock/recordings.html':
             return '/softhead/recordings.html'
         if self.route in ('/', '/index.html', '/live.html'):
@@ -324,17 +398,17 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return None
 
     def login_page(self, error=''):
+        title = 'IC-2730E-主控端' if self.operator_request else '登录软机头'
         body = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>登录软机头</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
 <style>
 *{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#191c1b;color:#edf1e9;font:16px system-ui,sans-serif}}
 main{{width:min(100%,360px);padding:28px;border:1px solid #414941;border-radius:12px;background:#232824}}h1{{font-size:22px;margin:0 0 22px}}
 form,label{{display:grid;gap:8px}}form{{gap:16px}}input,button{{font:inherit;border:1px solid #626d5d;border-radius:6px;padding:10px}}
 input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;background:#cfdfa8;color:#20271c;cursor:pointer}}p{{margin:0 0 14px;color:#ffd3b0}}
-</style></head><body><main><h1>登录软机头</h1>
+</style></head><body><main><h1>{title}</h1>
 {f'<p role="alert">{escape(error)}</p>' if error else ''}
-<form method="post"><label>用户名<input name="username" autocomplete="username" required></label>
-<label>密码<input type="password" name="password" autocomplete="current-password" required></label>
+<form method="post"><label>密码<input type="password" name="password" autocomplete="current-password" required></label>
 <button type="submit">登录</button></form></main></body></html>""".encode()
         self.send_response(401 if error else 200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -346,22 +420,23 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             self.wfile.write(body)
 
     @staticmethod
-    def session_signature(key, payload):
-        return hmac.digest(key, b'softhead-session-v1:' + payload.encode(), 'sha256').hex()
+    def session_signature(key, payload, operator=False):
+        context = b'softhead-operator-session-v1:' if operator else b'softhead-session-v1:'
+        return hmac.digest(key, context + payload.encode(), 'sha256').hex()
 
     def session_expiry(self, key):
         try:
             cookies = SimpleCookie(self.headers.get('Cookie', ''))
         except CookieError:
             return None
-        if SESSION_COOKIE not in cookies:
+        if self.session_cookie not in cookies:
             return None
-        token = cookies[SESSION_COOKIE].value
+        token = cookies[self.session_cookie].value
         if not re.fullmatch(r'\d{1,12}\.[0-9a-f]{32}\.[0-9a-f]{64}', token):
             return None
         payload, signature = token.rsplit('.', 1)
         expiry = int(payload.split('.', 1)[0])
-        valid = hmac.compare_digest(signature, self.session_signature(key, payload))
+        valid = hmac.compare_digest(signature, self.session_signature(key, payload, self.operator_request))
         return expiry if valid and expiry > time() else None
 
     def sign_in(self, expected, destination):
@@ -374,23 +449,24 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                 raise ValueError
             self.connection.settimeout(2)
             data = parse_qs(self.rfile.read(size).decode('ascii'), max_num_fields=2, strict_parsing=True)
-            if set(data) != {'username', 'password'} or any(len(values) != 1 for values in data.values()):
+            if set(data) not in ({'password'}, {'username', 'password'}) or any(len(values) != 1 for values in data.values()):
                 raise ValueError
-            username, password = data['username'][0], data['password'][0]
+            password = data['password'][0]
         except (ValueError, TimeoutError):
-            self.login_page('请输入用户名和密码。')
+            self.login_page('请输入密码。')
             return
         supplied = password.encode()
-        if username != self.server.username or not hmac.compare_digest(expected, supplied):
-            self.login_page('用户名或密码不正确。')
+        if not hmac.compare_digest(expected, supplied):
+            self.login_page('密码不正确。')
             return
         payload = f'{int(time()) + SESSION_SECONDS}.{secrets.token_hex(16)}'
-        signature = self.session_signature(expected, payload)
+        signature = self.session_signature(expected, payload, self.operator_request)
         scope = '/softhead/'
         self.send_response(303)
         self.send_header('Location', destination)
-        self.send_header('Set-Cookie', f'{SESSION_COOKIE}={payload}.{signature}; Path={scope}; '
-                                      f'Max-Age={SESSION_SECONDS}; Secure; HttpOnly; SameSite=Lax')
+        secure = 'Secure; ' if self.origin.startswith('https://') else ''
+        self.send_header('Set-Cookie', f'{self.session_cookie}={payload}.{signature}; Path={scope}; '
+                                      f'Max-Age={SESSION_SECONDS}; {secure}HttpOnly; SameSite=Lax')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', '0')
         self.end_headers()
@@ -406,7 +482,7 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
               (host not in self.server.loopback_hosts or not ip_address(self.client_address[0]).is_loopback)):
             self.send_error(403)
             return False
-        expected = self.server.authorization if secure else None
+        expected = self.server.operator_authorization if self.operator_request else self.server.authorization if secure else None
         if expected is None:
             return True
         destination = self.login_destination()
@@ -415,6 +491,9 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             return False
         self.auth_expiry = self.session_expiry(expected)
         if self.auth_expiry is not None:
+            if self.operator_request and not self.operator_route_allowed():
+                self.send_error(403)
+                return False
             return True
         if destination and self.command in ('GET', 'HEAD'):
             self.login_page()
@@ -444,9 +523,12 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         if not self.trusted() or self.headers.get('Origin') != self.origin:
             self.send_error(403)
             return
-        self.handle_action()
+        with self.server.extension.request_context(self):
+            self.handle_action()
 
     def handle_action(self):
+        if self.server.extension.handle_post(self):
+            return
         if self.route == '/recordings/delete':
             try:
                 size = int(self.headers.get('Content-Length', '0'))
@@ -457,7 +539,7 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                 name = body['name']
                 if not isinstance(name, str) or not RECORDING_NAME.fullmatch(name):
                     raise ValueError
-                recorder = self.server.recorder
+                recorder = self.server.extension.recording_recorder(self, body)
                 recorder.delete(name)
             except (ValueError, KeyError, TypeError, TimeoutError):
                 self.json_reply({'error': '录音文件无效'}, 400)
@@ -532,6 +614,14 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         except (ValueError, KeyError, TypeError, TimeoutError):
             self.json_reply({'error': '无效操作'}, 400)
             return
+        if self.operator_request and action not in OPERATOR_ACTIONS:
+            self.send_error(403)
+            return
+        if self.headers.get('X-Softhead-Release') == '1' and action != 'tx-stop':
+            self.json_reply({'error': '释放通道仅接受 PTT 松开'}, 400)
+            return
+        if self.server.extension.before_action(self, action, value):
+            return
         if action == 'power' and value == 'recover-off' and not ip_address(self.client_address[0]).is_loopback:
             self.send_error(403)
             return
@@ -584,8 +674,18 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         if '/' in filename or filename not in self.server.web_files:
             self.send_error(404)
             return
-        self.path = '/' + filename
         self.serving_static = True
+        asset = self.server.extension.assets.get(filename)
+        if asset is not None:
+            data = Path(asset).read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type', mimetypes.guess_type(filename)[0] or 'application/octet-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(data)
+            return
+        self.path = '/' + filename
         if self.command == 'HEAD':
             super().do_HEAD()
         else:
@@ -602,19 +702,34 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         if self.redirect_panel() or not self.authorized():
             return
         route = self.route
-        if route == '/live/state':
+        if self.server.extension.handle_get(self):
+            return
+        if route == '/extension':
             if not self.trusted():
                 self.send_error(403)
                 return
-            if self.server.live is None:
-                self.json_reply({**empty_snapshot(), 'network_enabled': False, 'live_available': False})
-                return
-            snapshot = self.server.live.snapshot
-            if not (self.proxied or self.server.tls or
-                    ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
-                snapshot['tx_enabled'] = False
-            self.json_reply(snapshot)
+            self.json_reply({'client': self.server.extension.client, 'stylesheet': self.server.extension.stylesheet})
             return
+        if route == '/live/state':
+            with self.server.extension.request_context(self):
+                if not self.trusted():
+                    self.send_error(403)
+                    return
+                if self.server.live is None:
+                    snapshot = {**empty_snapshot(), 'network_enabled': False, 'live_available': False}
+                    if self.operator_request:
+                        snapshot['recording'] = self.server.recording_indicator()
+                    self.json_reply(snapshot)
+                    return
+                snapshot = dict(self.server.live.snapshot)
+                if self.operator_request:
+                    snapshot['recording'] = self.server.recording_indicator()
+                if not (self.proxied or self.server.tls or
+                        ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
+                    snapshot['tx_enabled'] = False
+                self.server.extension.decorate_state(self, snapshot)
+                self.json_reply(snapshot)
+                return
         if route == '/recordings/state':
             if not self.trusted():
                 self.send_error(403)
@@ -661,7 +776,12 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
 
     def recording_file(self):
         name = self.route.removeprefix('/recordings/file/')
-        recorder = self.server.recorder
+        try:
+            query = {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
+            recorder = self.server.extension.recording_recorder(self, query)
+        except (ValueError, KeyError, TypeError):
+            self.send_error(404)
+            return
         path = recorder.directory / name
         if not RECORDING_NAME.fullmatch(name) or path.is_symlink() or not path.is_file():
             self.send_error(404)
@@ -732,9 +852,12 @@ def main():
     args = parser.parse_args()
     try:
         config = load_config(args.config) if args.config.exists() or args.config != Path('config.toml') else {}
-        if 'profiles' in config:
+        extension = load_extension(config, args.config.parent, sys.modules[__name__])
+        base_config = extension.prepare_config(config)
+        if 'profiles' in base_config:
             parser.error('此公开版本仅支持单套 [nrl] 配置，请使用 config.example.toml 配置')
-        web, nrl, bind, port, origin, proxies, hosts, username, password, identity = setup(config, args.config.parent)
+        web, nrl, bind, port, origin, proxies, hosts, username, password, identity = setup(base_config, args.config.parent)
+        _, operator_password = operator_auth(config, args.config.parent)
         tls = None
         if origin and not proxies:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -748,15 +871,17 @@ def main():
 
     signal.signal(signal.SIGTERM, terminate)
     handler = partial(PreviewHandler, directory=str(DIST))
-    with PreviewServer((bind, port), handler) as server:
+    with extension.server_class(PreviewServer)((bind, port), handler) as server:
+        server.extension = extension
         server.tls = tls
         server.authorization = password.encode() if origin else None
+        server.operator_authorization = operator_password
         server.username = username
         server.public_origin = origin
         server.trusted_proxies = proxies
         server.loopback_hosts = {f'127.0.0.1:{server.server_port}', f'localhost:{server.server_port}'}
         server.allowed_hosts = {host.lower() for host in hosts}
-        server.web_files = {path.name for path in DIST.iterdir() if path.is_file()}
+        server.web_files = {path.name for path in DIST.iterdir() if path.is_file()} | set(extension.assets)
         recording_root = Path(os.environ.get('SOFTHEAD_RECORDINGS', 'recordings'))
 
         server.device_status_url = nrl.get('device_status_url')
@@ -766,6 +891,7 @@ def main():
                                   identity, nrl['host_ssid'], nrl.get('tx_limit_seconds', 60),
                                   nrl.get('offline_idle_seconds', 300), server.recorder,
                                   server.device_status_url) if identity else None
+        extension.configure(server, recording_root)
         print(f'软机头网页 {origin or f"http://127.0.0.1:{server.server_port}"}/softhead/', flush=True)
         try:
             server.serve_forever()

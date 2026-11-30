@@ -3,6 +3,45 @@ const FRAME_BYTES = 100;
 const START_BUFFER = 0.075;
 const MAX_BUFFER = 0.25;
 const DEFAULT_PLAYBACK_GAIN = 10;
+const OUTPUT_HOLD_SECONDS = 1;
+
+// iOS treats a default Web Audio context as ambient audio, which obeys the
+// ringer switch. Declare media playback, while keeping microphone use compatible.
+const audioSessionClaims = new Map();
+let previousAudioSessionType;
+
+function applyAudioSession() {
+  try {
+    const session = navigator.audioSession;
+    if (!session) return;
+    if (previousAudioSessionType === undefined && audioSessionClaims.size) previousAudioSessionType = session.type;
+    const kinds = [...audioSessionClaims.values()];
+    const desired = kinds.includes('microphone') ? 'play-and-record' :
+      kinds.includes('playback') ? 'playback' : previousAudioSessionType;
+    if (desired !== undefined && session.type !== desired) session.type = desired;
+    if (!audioSessionClaims.size) previousAudioSessionType = undefined;
+  } catch {
+    // Browsers without a writable Audio Session API keep their existing path.
+  }
+}
+
+export function refreshAudioSession() {
+  applyAudioSession();
+  if (![...audioSessionClaims.values()].includes('microphone')) {
+    window.dispatchEvent(new Event('softhead-playback-resume'));
+  }
+}
+
+export function claimAudioSession(kind) {
+  const token = {};
+  audioSessionClaims.set(token, kind);
+  applyAudioSession();
+  return () => {
+    if (!audioSessionClaims.delete(token)) return;
+    if (kind === 'microphone') refreshAudioSession();
+    else applyAudioSession();
+  };
+}
 
 export function pcmRms(samples) {
   let sum = 0;
@@ -59,6 +98,9 @@ export class AudioRecords {
 class Playout {
   #sources = new Set();
   #next = 0;
+  #warmSource = null;
+  #warmTimer = null;
+  #warmUntil = 0;
 
   constructor(context) {
     this.context = context;
@@ -77,7 +119,35 @@ class Playout {
     this.gain.connect(context.destination);
   }
 
+  keepWarm(seconds = OUTPUT_HOLD_SECONDS) {
+    if (!this.#warmSource) {
+      const source = this.context.createBufferSource();
+      // Digital silence holds the output route open; it never fabricates a beep.
+      source.buffer = this.context.createBuffer(1, 800, SAMPLE_RATE);
+      source.loop = true;
+      source.connect(this.input);
+      source.start();
+      this.#warmSource = source;
+    }
+    this.#warmUntil = Math.max(this.#warmUntil, performance.now() + seconds * 1000);
+    clearTimeout(this.#warmTimer);
+    this.#warmTimer = setTimeout(() => this.#stopWarm(), Math.max(0, this.#warmUntil - performance.now()));
+  }
+
+  #stopWarm() {
+    clearTimeout(this.#warmTimer);
+    this.#warmTimer = null;
+    const source = this.#warmSource;
+    this.#warmSource = null;
+    this.#warmUntil = 0;
+    if (source) {
+      source.stop();
+      source.disconnect();
+    }
+  }
+
   reset() {
+    this.#stopWarm();
     for (const source of this.#sources) source.stop();
     this.#sources.clear();
     this.#next = 0;
@@ -106,11 +176,12 @@ class Playout {
     this.#sources.add(source);
     source.start(this.#next);
     this.#next += buffer.duration;
+    this.keepWarm(OUTPUT_HOLD_SECONDS + Math.max(0, this.#next - this.context.currentTime));
     if (measureLevel) return Math.min(1, Math.sqrt(energy / samples.length) * this.input.gain.value) * this.gain.gain.value;
   }
 }
 
-export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false, followRadio = false } = {}) {
+export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false, followRadio = false, initialDenoise = compact } = {}) {
   const section = document.createElement('section');
   section.className = compact ? 'panel-audio' : 'protocol-audio';
   section.setAttribute('aria-label', '电台接收音频');
@@ -157,11 +228,13 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
   let controller = null;
   let context;
   let playout;
-  let muted = false;
   let playbackMuted = false;
   let playbackGain = DEFAULT_PLAYBACK_GAIN;
   let radioReady = false;
   let retry = null;
+  let streamConnected = false;
+  let receivedAudio = false;
+  let releasePlaybackSession = null;
   const preferenceKey = 'softhead.receive-audio.enabled';
   let enabled = true;
   if (followRadio) {
@@ -174,7 +247,7 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
     }
   }
   const setGain = () => {
-    if (playout) playout.gain.gain.value = (muted || playbackMuted) ? 0 : Number(volume.value) / 100;
+    if (playout) playout.gain.gain.value = playbackMuted ? 0 : Number(volume.value) / 100;
   };
   const volumeReadout = section.querySelector('output');
   const muteButton = section.querySelector('.audio-mute');
@@ -189,7 +262,8 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
     });
   }
   const denoiseButton = section.querySelector('[data-playback-denoise]');
-  let denoise = compact;
+  let denoise = initialDenoise;
+  denoiseButton?.setAttribute('aria-pressed', String(denoise));
   let suppression = -18;
   const suppressionInput = section.querySelector('[data-noise-suppression]');
   section.querySelector('[data-apply-suppression]')?.addEventListener('click', () => {
@@ -218,20 +292,26 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
     playbackMuted = false;
     updateVolume();
   });
-  muteButton?.addEventListener('click', () => {
+  function togglePlaybackMute() {
     playbackMuted = !playbackMuted;
     if (playbackMuted) volumeBeforeMute = volume.value;
     volume.value = playbackMuted ? '0' : volumeBeforeMute;
     updateVolume();
     if (playbackMuted) showReceiveLevel?.(0);
-  });
+    return playbackMuted;
+  }
+  muteButton?.addEventListener('click', togglePlaybackMute);
 
   function stop() {
     clearTimeout(retry);
     retry = null;
     controller?.abort();
     controller = null;
+    streamConnected = false;
+    receivedAudio = false;
     playout?.reset();
+    releasePlaybackSession?.();
+    releasePlaybackSession = null;
     showReceiveLevel?.(0);
     button.textContent = '开始监听';
     if (compact) button.setAttribute('aria-pressed', 'false');
@@ -253,19 +333,82 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
     start();
   }
 
-  function unlockPlayback(event) {
-    if (!event.isTrusted || !enabled || !radioReady) return;
-    if (context?.state === 'suspended') context.resume().catch(() => {});
+  function renderPlayback() {
+    if (!controller) return;
+    const running = context?.state === 'running';
+    const label = running ? '停止监听' : '点击播放';
+    if (button.textContent !== label) button.textContent = label;
+    const message = !running
+      ? receivedAudio ? '已收到机身音频，点击播放以恢复声音' : '浏览器暂停了声音，点击播放以允许音频'
+      : receivedAudio ? '正在接收机身音频' : streamConnected ? '已连接，等待机身音频' : '正在连接音频';
+    if (status.textContent !== message) status.textContent = message;
   }
 
+  function ensureContext() {
+    releasePlaybackSession ??= claimAudioSession('playback');
+    applyAudioSession();
+    if (!context || context.state === 'closed') {
+      context = new AudioContext({ latencyHint: 'interactive' });
+      playout = new Playout(context);
+      playout.input.gain.value = playbackGain;
+      context.addEventListener('statechange', renderPlayback);
+    }
+    setGain();
+  }
+
+  function resumePlayback() {
+    try {
+      ensureContext();
+      // A blocked resume can remain pending on mobile. Keep the stream alive and
+      // show an explicit unlock action rather than awaiting it indefinitely.
+      const expected = context;
+      const resumed = () => {
+        if (context === expected && context.state === 'running' && enabled && (controller || radioReady)) playout?.keepWarm();
+        renderPlayback();
+      };
+      if (context.state !== 'running') context.resume().then(resumed).catch(renderPlayback);
+      else resumed();
+    } catch (error) {
+      status.textContent = '无法启用声音：' + error.message;
+    }
+  }
+
+  const unlockClicks = new WeakSet();
+  let unlockButtonGesture = false;
+  function unlockPlayback(event) {
+    if (!event.isTrusted || !enabled) return;
+    // Prime audio during the connection/power gesture too, before async state
+    // polling discovers the powered radio and the browser activation expires.
+    if (event.type === 'pointerdown' || event.type === 'keydown' && [' ', 'Enter'].includes(event.key)) {
+      unlockButtonGesture = event.target.closest('button') === button && !!controller && context?.state !== 'running';
+    }
+    if (event.type === 'click' && event.target.closest('button') === button && controller &&
+        (unlockButtonGesture || context?.state !== 'running' || button.textContent === '点击播放')) {
+      unlockClicks.add(event);
+    }
+    if (event.type === 'click') unlockButtonGesture = false;
+    resumePlayback();
+  }
+
+  window.addEventListener('softhead-playback-resume', () => {
+    if (enabled && controller) {
+      playout?.reset();
+      resumePlayback();
+    }
+  });
   window.addEventListener('pagehide', stop);
   if (followRadio) {
     window.addEventListener('pageshow', startWhenReady);
-    window.addEventListener('click', unlockPlayback, { capture: true });
-    window.addEventListener('keydown', unlockPlayback, { capture: true });
+    for (const type of ['pointerdown', 'touchend', 'click', 'keydown']) {
+      window.addEventListener(type, unlockPlayback, { capture: true, passive: true });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && enabled && controller) resumePlayback();
+    });
     if (enabled) waitForRadio();
   }
-  button.addEventListener('click', () => {
+  button.addEventListener('click', event => {
+    if (unlockClicks.has(event) || controller && context?.state !== 'running') { resumePlayback(); return; }
     if (followRadio) {
       setEnabled(!enabled);
       if (enabled) startWhenReady();
@@ -285,20 +428,11 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
     status.textContent = '正在连接音频';
     let reader;
     try {
-      if (!context) {
-        context = new AudioContext({ latencyHint: 'interactive' });
-        playout = new Playout(context);
-        playout.input.gain.value = playbackGain;
-      }
-      setGain();
-      if (followRadio) {
-        if (context.state === 'suspended') {
-          status.textContent = '点击页面以允许播放音频';
-          await context.resume();
-        }
-      } else {
-        await context.resume();
-      }
+      ensureContext();
+      streamConnected = false;
+      receivedAudio = false;
+      resumePlayback();
+      renderPlayback();
       if (current.signal.aborted) return;
       const response = await fetch(denoise ? endpoint + `?denoise=speex&suppression=${suppression}` : endpoint, {
         headers: { 'X-Softhead-Audio': '1' },
@@ -324,14 +458,16 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
       }
       reader = response.body.getReader();
       const records = new AudioRecords();
-      status.textContent = '已连接，等待机身音频';
+      streamConnected = true;
+      renderPlayback();
       while (true) {
         const { done, value } = await reader.read();
         if (done || current.signal.aborted) break;
         records.push(value, frame => {
-          const level = playout.push(frame, !!showReceiveLevel);
+          receivedAudio = true;
+          const level = context.state === 'running' ? playout.push(frame, !!showReceiveLevel) : pcmRms(decodeALaw(frame));
           showReceiveLevel?.(level);
-          status.textContent = '正在接收机身音频';
+          renderPlayback();
         });
       }
       if (!current.signal.aborted) throw new Error('监听已结束，可重新开始');
@@ -354,17 +490,16 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
   }
   return {
     setTransmitLevel: showTransmitLevel,
+    prepareForOperation() {
+      if (!enabled || followRadio && !radioReady) return;
+      resumePlayback();
+    },
     setRadioReady(ready) {
       if (!followRadio || radioReady === ready) return;
       radioReady = ready;
       if (!ready) stop();
       startWhenReady();
     },
-    toggleMute() {
-      muted = !muted;
-      setGain();
-      if (muted) showReceiveLevel?.(0);
-      return muted;
-    },
+    toggleMute: togglePlaybackMute,
   };
 }

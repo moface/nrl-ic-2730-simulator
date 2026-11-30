@@ -58,3 +58,13 @@ def setup(config, directory):
     if type(limit) is not int or not 1 <= limit <= 600 or type(idle) is not int or idle < 1:
         raise ValueError('发射时限须为 1–600 秒，自动脱网时限须为正整数')
     return web, nrl, bind, port, origin, proxies, hosts, auth.get('username', 'softhead'), password, identity
+
+
+def operator_auth(config, directory):
+    options = config.get('operator_auth', {})
+    username = options.get('username', 'by1bj')
+    password = ((directory / options['password_file']).read_text().rstrip('\r\n')
+                if options.get('password_file') else options.get('password', 'by1bj'))
+    if not isinstance(password, str) or len(password) < 5:
+        raise ValueError('主控端密码至少 5 位')
+    return username, password.encode()

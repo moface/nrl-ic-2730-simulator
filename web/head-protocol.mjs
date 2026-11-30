@@ -43,7 +43,7 @@ export function parseFrame(source, size) {
 export function displayMeterLevel(labels, steps, meterBytes) {
   // On-air calibration: 0x03, 0x07 and 0x3F light 4, 6 and 12 segments.
   const bars = steps == null ? steps : steps * 2;
-  if (!labels.includes('TX')) return bars == null ? bars : Math.min(9, bars);
+  if (!labels.includes('TX')) return bars == null ? bars : Math.min(12, bars);
   if ((meterBytes?.[1] & 0x40) && bars > 0) return Math.min(12, bars);
   // The bridge briefly retains TX after the radio's raw flag drops.
   if (labels.includes('LOW')) return 4;

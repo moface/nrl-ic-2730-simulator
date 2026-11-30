@@ -1,7 +1,7 @@
 const $=s=>document.querySelector(s);const $$=s=>[...document.querySelectorAll(s)];
 const defaults=()=>({on:true,main:0,muted:false,locked:false,tx:false,rx:false,monitor:false,micEntry:null,light:3,beep:true,menu:null,edit:false,bluetooth:false,vox:false,bands:[{freq:145500,vol:5,sql:15,power:2,mem:false,ch:1,mhz:false,tone:0,duplex:0,step:5,mode:'FM',call:null,priority:0,scan:false},{freq:433500,vol:5,sql:15,power:2,mem:false,ch:2,mhz:false,tone:0,duplex:0,step:5,mode:'FM',call:null,priority:0,scan:false}]});
 let state=defaults(),rotations={},scanTimer;let audio;const callFrequencies=[145500,433500];const memories=[145500,145000,433500,438500,439750,144800,435000,145700];const skippedChannels=new Set();const toneModes=['OFF','TONE','TSQL','DTCS','TSQL-R','DTCS-R','TSQL BELL','DTCS BELL','DTC.OFF','TON.DTC','DTC.TSQ','TON.TSQ'];const modes=['FM','FM-N','AM','AM-N'];const tuningSteps=[5,6.25,10,12.5,15,20,25,30,50];const menus=['TONE','OFFSET','R TONE','C TONE','CODE','TS','LIGHT','MODE','PRIO','SKIP'];let menuValues=['OFF','0.600','88.5','88.5','023','5.0','3','FM','OFF','OFF'];
-const segments={0:'abcedf',1:'bc',2:'abged',3:'abgcd',4:'fgbc',5:'afgcd',6:'afgecd',7:'abc',8:'abcdefg',9:'abfgcd',C:'adef',A:'abcefg',B:'cdefg',D:'bcdeg',E:'adefg',F:'aefg','-':'g',' ':''};const polygons={a:'9,2 35,2 40,7 35,12 9,12 4,7',b:'37,14 42,9 42,38 37,43 32,38 32,19',c:'37,47 42,42 42,72 37,77 32,72 32,52',d:'9,74 35,74 40,79 35,84 9,84 4,79',e:'2,47 7,42 12,47 12,72 7,77 2,72',f:'2,14 7,9 12,14 12,38 7,43 2,38',g:'9,38 35,38 40,43 35,48 9,48 4,43'};
+const segments={0:'abcedf',1:'bc',2:'abged',3:'abgcd',4:'fgbc',5:'afgcd',6:'afgecd',7:'abc',8:'abcdefg',9:'abfgcd',C:'adef',A:'abcefg',B:'cdefg',D:'bcdeg',E:'adefg',F:'aefg',P:'abefg','-':'g',' ':''};const polygons={a:'9,2 35,2 40,7 35,12 9,12 4,7',b:'37,14 42,9 42,38 37,43 32,38 32,19',c:'37,47 42,42 42,72 37,77 32,72 32,52',d:'9,74 35,74 40,79 35,84 9,84 4,79',e:'2,47 7,42 12,47 12,72 7,77 2,72',f:'2,14 7,9 12,14 12,38 7,43 2,38',g:'9,38 35,38 40,43 35,48 9,48 4,43'};
 // Fixed LCD coordinates follow the controller-display diagram in the IC-2730 manual.
 // Both bands use the same 520 × 280 coordinate grid, so labels cannot drift with fonts.
 function lcdNumber(chars,x,y,width,height){let parts=[],offset=0;for(const c of chars){if(c==='.'){parts.push(`<rect x="${offset}" y="77" width="6" height="7" rx="1"/>`);offset+=10;continue}parts.push(`<g transform="translate(${offset},0)">${Object.entries(polygons).map(([k,p])=>`<polygon points="${p}" opacity="${segments[c]?.includes(k)?1:.018}"/>`).join('')}</g>`);offset+=49}return `<g transform="translate(${x},${y}) scale(${width/offset},${height/86})">${parts.join('')}</g>`}
@@ -160,6 +160,8 @@ function turn(kind,i,delta,repeat=false){if(window.panelIsLive){window.realPanel
 let pttTimer;function ptt(on){if(window.panelIsLive)return;if(on&&(!state.on||state.menu!==null||state.micEntry?.kind==='freq'))return;if(state.tx===on)return;if(window.headProtocolPreview)window.headProtocolPreview.ptt(on);state.tx=on;clearTimeout(pttTimer);if(on)pttTimer=setTimeout(()=>ptt(false),30000);note(on?'模拟 PTT 按下 · 没有射频发射':'模拟 PTT 释放');render()}
 $$('[data-action]').forEach(button => {
   const isPower = button.dataset.action === 'power';
+  const isMain = window.panelIsLive && button.dataset.action === 'main';
+  let pressedAt = 0;
   const band = () => Number(button.dataset.band ?? state.main);
   let timer;
   let held = false;
@@ -174,9 +176,11 @@ $$('[data-action]').forEach(button => {
   button.addEventListener('pointerdown', event => {
     if (event.button !== 0 || pointerId !== null) return;
     held = false;
-    button.setPointerCapture(event.pointerId);
+    if (!(document.body.classList.contains('mobile-page') && event.pointerType === 'touch')) button.setPointerCapture(event.pointerId);
     pointerId = event.pointerId;
     if (isPower) button.classList.add('is-pressed');
+    pressedAt = event.timeStamp;
+    if (isMain) return;
     timer = setTimeout(() => {
       held = true;
       action(button.dataset.action, band(), true);
@@ -185,7 +189,10 @@ $$('[data-action]').forEach(button => {
   button.addEventListener('pointerup', event => {
     if (event.pointerId !== pointerId) return;
     clearPress();
-    if (!held) action(button.dataset.action, band());
+    if (isMain) {
+      const threshold = 950;
+      action(button.dataset.action, band(), event.timeStamp - pressedAt >= threshold);
+    } else if (!held) action(button.dataset.action, band());
   });
   for (const type of ['pointercancel', 'lostpointercapture', 'blur']) {
     button.addEventListener(type, clearPress);
@@ -238,15 +245,17 @@ $$('[data-knob]').forEach(knob => {
     half.textContent = glyph;
     half.addEventListener('pointerdown', event => {
       if (event.button !== 0 || active) return;
-      event.preventDefault();
+      const mobileTouch = document.body.classList.contains('mobile-page') && event.pointerType === 'touch';
+      if (!mobileTouch) event.preventDefault();
       knob.classList.add('pointer-focused');
       knob.focus({preventScroll:true});
-      half.setPointerCapture(event.pointerId);
-      active = {id:event.pointerId, x:event.clientX, y:event.clientY};
+      if (!mobileTouch) half.setPointerCapture(event.pointerId);
+      active = {id:event.pointerId, x:event.clientX, y:event.clientY, deferred: document.body.classList.contains('mobile-page') && event.pointerType === 'touch'};
       knobStops.add(stop);
-      rotate(direction);
+      if (!active.deferred) rotate(direction);
       function repeat() {
         if (!active) return;
+        active.deferred = false;
         rotate(direction, true);
         timer = setTimeout(repeat, 160);
       }
@@ -255,7 +264,11 @@ $$('[data-knob]').forEach(knob => {
     half.addEventListener('pointermove', event => {
       if (active?.id === event.pointerId && Math.hypot(event.clientX - active.x, event.clientY - active.y) > 8) stop(event);
     });
-    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) half.addEventListener(type, stop);
+    half.addEventListener('pointerup', event => {
+      if (active?.id === event.pointerId && active.deferred) rotate(direction);
+      stop(event);
+    });
+    for (const type of ['pointercancel', 'lostpointercapture']) half.addEventListener(type, stop);
     knob.append(half);
   }
 
@@ -271,7 +284,7 @@ $$('[data-knob]').forEach(knob => {
   });
 });
 $('#ptt').addEventListener('keydown',e=>{if((e.code==='Space'||e.key==='Enter')&&!e.repeat){e.preventDefault();ptt(true)}});$('#ptt').addEventListener('keyup',e=>{if(e.code==='Space'||e.key==='Enter'){e.preventDefault();ptt(false)}});$('#ptt').addEventListener('blur',()=>ptt(false));
-$('#ptt').addEventListener('pointerdown',e=>{e.currentTarget.setPointerCapture(e.pointerId);ptt(true)});for(const e of ['pointerup','pointercancel','lostpointercapture'])$('#ptt').addEventListener(e,()=>ptt(false));document.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat&&!/INPUT|BUTTON|SELECT|TEXTAREA/.test(e.target.tagName)&&!document.querySelector('dialog[open]')){e.preventDefault();ptt(true)}if(e.key==='Escape'){ptt(false);state.menu=null;render()}});document.addEventListener('keyup',e=>{if(e.code==='Space')ptt(false)});window.addEventListener('blur',()=>ptt(false));document.addEventListener('visibilitychange',()=>{if(document.hidden)ptt(false)});
+$('#ptt').addEventListener('pointerdown',e=>{if(!(document.body.classList.contains('mobile-page')&&e.pointerType==='touch'))e.currentTarget.setPointerCapture(e.pointerId);ptt(true)});for(const e of ['pointerup','pointercancel','lostpointercapture'])$('#ptt').addEventListener(e,()=>ptt(false));document.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat&&!/INPUT|BUTTON|SELECT|TEXTAREA/.test(e.target.tagName)&&!document.querySelector('dialog[open]')){e.preventDefault();ptt(true)}if(e.key==='Escape'){ptt(false);state.menu=null;render()}});document.addEventListener('keyup',e=>{if(e.code==='Space')ptt(false)});window.addEventListener('blur',()=>ptt(false));document.addEventListener('visibilitychange',()=>{if(document.hidden)ptt(false)});
 $('#rx').onclick=()=>{if(!state.on)return;state.rx=!state.rx;note(state.rx?'模拟双段来信':'模拟来信停止');render()};$('#light').onclick=()=>{state.light=(state.light+1)%4;note('背光等级 '+state.light);render()};$('#lockToggle').onclick=()=>action('menu',state.main,true);$('#guide').onclick=()=>$('#guideDialog').showModal();$('#reset').onclick=()=>{ptt(false);clearTimeout(pttTimer);skippedChannels.clear();memories.splice(0,memories.length,145500,145000,433500,438500,439750,144800,435000,145700);state=defaults();$('#sound').classList.add('selected');$('#sound').setAttribute('aria-pressed','true');menuValues=['OFF','0.600','88.5','88.5','023','5.0','3','FM','OFF','OFF'];rotations={};ptt(false);note('模拟状态已复位');render()};$('#sound').onclick=e=>{state.beep=!state.beep;e.currentTarget.classList.toggle('selected',state.beep);e.currentTarget.setAttribute('aria-pressed',state.beep);note(state.beep?'按键音开启':'按键音关闭');beep()};$$('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 $('#lcd').addEventListener('dblclick',e=>{const el=e.target.closest('[data-edit]');if(!el||!state.on||state.locked||state.menu!==null)return;state.main=Number(el.dataset.edit);$('#frequencyInput').value=fullFrequency(state.bands[state.main].freq);$('#frequencyDialog').showModal();$('#frequencyInput').focus();$('#frequencyInput').select()});$('#frequencyForm').onsubmit=e=>{e.preventDefault();let n=parseFrequency($('#frequencyInput').value);if(n===null){$('#frequencyError').textContent='请输入 118–174 或 375–550 MHz 范围内、精度为 250 Hz 整数倍的频率';return}state.bands[state.main].freq=n;state.bands[state.main].mem=false;$('#frequencyError').textContent='';$('#frequencyDialog').close();note('频率设为 '+fullFrequency(n)+' MHz');render()};
 $('#dtmfKeys').innerHTML='123A456B789C*0#D'.split('').map(c=>`<button type="button" data-tone="${c}">${c}</button>`).join('');$$('[data-tone]').forEach(b=>b.onclick=()=>{beep(1100,.1);$('#dtmfReadout').textContent=($('#dtmfReadout').textContent+b.dataset.tone).slice(-16);note('模拟 DTMF '+b.dataset.tone)});

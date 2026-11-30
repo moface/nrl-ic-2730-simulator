@@ -6,15 +6,21 @@ const headers = { 'X-Softhead-Audio': '1', 'Content-Type': 'application/json' };
 import { mountPtt } from './ptt-controls.mjs';
 export { encodeALaw } from './ptt-controls.mjs';
 
+export function controlHeaders() { return { ...headers }; }
+export function setControlContext(context) {
+  if (context) headers['X-Softhead-Context'] = context;
+  else delete headers['X-Softhead-Context'];
+}
+
 export async function command(action, value, audio, endpoint = 'live/action') {
   const response = await fetch(endpoint, {
-    method: 'POST', headers, keepalive: action === 'tx-stop',
+    method: 'POST', headers: action === 'tx-stop' ? { ...headers, 'X-Softhead-Release': '1' } : headers, keepalive: action === 'tx-stop',
     body: JSON.stringify({ action, value, audio }),
-    signal: AbortSignal.timeout(value === 'shutdown-and-off' ? 20000 : action === 'network' ? 4500 : 700),
+    signal: AbortSignal.timeout(value === 'shutdown-and-off' ? 20000 : action === 'network' ? 6000 : 700),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.error) {
-    const error = new Error(result?.error || `操作未送达（HTTP ${response.status}）`);
+    const error = new Error((result?.error || `操作未送达（HTTP ${response.status}）`).replaceAll('硬机头或其他软机头', '其他机头').replaceAll('硬机头', '机头'));
     if (response.status === 409 && result?.confirm_network === true) error.confirmNetwork = true;
     if (response.status === 409 && result?.confirm_shutdown === true) error.confirmShutdown = true;
     throw error;
@@ -24,7 +30,7 @@ export async function command(action, value, audio, endpoint = 'live/action') {
 export function watchPanelActivity(getState, endpoint = 'live/action') {
   let lastSent = -Infinity;
   function record(event) {
-    if (!event.isTrusted || event.repeat || !getState()?.network_enabled ||
+    if (!event.isTrusted || event.repeat || getState()?.page_control?.owned === false || !getState()?.network_enabled ||
         performance.now() - lastSent < 1000) return;
     lastSent = performance.now();
     command('activity', 'web', undefined, endpoint).catch(() => {});
@@ -183,6 +189,7 @@ function mount() {
       if (response.status === 401) pageEnded = true;
       if (!response.ok) throw new Error(response.status === 401 ? '登录已过期，请刷新页面重新登录' : '实机连接断开');
       state = await response.json();
+      setControlContext(state.control_context);
       updateDisplay(state.lcd, state.meter, state.flags, state.meter_bytes);
       const power = {on:'开机', off:'关机', unknown:'待同步'}[state.power];
       link.textContent = state.network_enabled === false ? (state.offline_reason === 'host-offline-idle' ? '软机头已自动脱网（机身盒子离线闲置超时）' : state.offline_reason === 'power-off-idle' ? '软机头已自动脱网（关机闲置超时）' : '软机头已脱网，请从实机面板联网') : state.online ? `NRL 在线 · 机身${power}${state.tx ? ' · PTT 请求保持中' : state.tx_releasing ? ' · 正在释放 PTT' : ''}` : 'NRL 离线';
@@ -191,7 +198,8 @@ function mount() {
       updateDisplay([]);
       link.textContent = pageEnded ? error.message : '实机连接断开';
     }
-    transmit.setState(state);
+    if (state?.page_control?.owned === false) link.textContent = state.page_control.message;
+    transmit.setState(state?.page_control?.owned === false ? null : state);
     const wakeStatus = {
       handshake: '正在等待机身握手…',
       pressing: '正在执行开机长按…',
@@ -209,7 +217,7 @@ function mount() {
       button.disabled = !ready || (button.dataset.command?.startsWith('dial:') && !state?.dial_ready);
     });
     panel.querySelector('.dial-sync').textContent = state?.power === 'on' && !state.dial_ready
-      ? '从调试页开机后可同步左右调谐。' : '';
+      ? '调谐旋钮未同步。请到实机面板点击「一键关机再开」，或在本页关机后重新开机。' : '';
     for (const input of levelInputs) {
       input.disabled = !ready;
       const sent = input.dataset.sql ? state?.sql_targets?.[input.dataset.sql]
@@ -295,8 +303,7 @@ function mount() {
     if (powerHold === null) return;
     clearTimeout(powerHold);
     if (shortPress && powerHold !== -1 && state?.power === 'on') {
-      const muted = receiver.toggleMute();
-      result.textContent = muted ? '网页接收已静音' : '网页接收已取消静音';
+      receiver.toggleMute();
     }
     powerHold = null;
   }

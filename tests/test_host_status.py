@@ -10,6 +10,7 @@ class HostOfflineTests(unittest.TestCase):
                                    0, 60, 300)
         self.head = self.session.head = Mock()
         self.head.close.return_value = True
+        self.head.request.return_value = None
         self.head.stop_event.is_set.return_value = False
         self.head.snapshot = dict(online=True, power='unknown', busy=False, tx=False,
                                   tx_releasing=False, flags=[[], []])
@@ -28,9 +29,76 @@ class HostOfflineTests(unittest.TestCase):
 
     def test_online_powered_on_still_requires_confirmation(self):
         self.head.snapshot['power'] = 'on'
+        self.head.request.side_effect = lambda action, value: self.head.snapshot.update(power_readback_revision=1)
         with patch.object(self.session, 'lookup_host_online', return_value=True):
             self.assertEqual(self.session.disconnect_after_power_off(shutdown=False), POWER_OFF_REQUIRED)
-        self.head.request.assert_not_called()
+        self.head.request.assert_called_once_with('display-poll', 'power')
+
+    def test_already_off_never_sends_a_power_key_even_with_shutdown_selected(self):
+        for shutdown in (False, True):
+            self.session.head = self.head
+            self.head.reset_mock()
+            self.head.snapshot.update(power='off', online=False)
+            self.assertIsNone(self.session.disconnect_after_power_off(shutdown))
+            self.head.request.assert_not_called()
+            self.head.close.assert_called_once()
+
+    def test_stale_on_snapshot_refreshes_to_off_without_power_key(self):
+        self.head.snapshot['power'] = 'on'
+        self.head.request.side_effect = lambda action, value: self.head.snapshot.update(power='off')
+        with patch.object(self.session, 'lookup_host_online', return_value=True):
+            self.assertIsNone(self.session.disconnect_after_power_off(shutdown=True))
+        self.head.request.assert_called_once_with('display-poll', 'power')
+        self.head.close.assert_called_once()
+
+    def test_unknown_after_reconnect_can_confirm_off_by_read_only_poll(self):
+        self.head.request.side_effect = lambda action, value: self.head.snapshot.update(power='off')
+        with patch.object(self.session, 'lookup_host_online', return_value=True):
+            self.assertIsNone(self.session.disconnect_after_power_off(shutdown=False))
+        self.head.request.assert_called_once_with('display-poll', 'power')
+        self.head.close.assert_called_once()
+
+    def test_confirmed_on_sends_only_one_shutdown_then_waits_for_off(self):
+        self.head.snapshot['power'] = 'on'
+        def request(action, value):
+            if action == 'display-poll': self.head.snapshot['power_readback_revision'] = 1
+            elif action == 'power-off-safe': self.head.snapshot['power'] = 'off'
+        self.head.request.side_effect = request
+        with patch.object(self.session, 'lookup_host_online', return_value=True):
+            self.assertIsNone(self.session.disconnect_after_power_off(shutdown=True))
+        self.assertEqual([call.args for call in self.head.request.call_args_list],
+                         [('display-poll', 'power'), ('power-off-safe', 'off')])
+        self.head.close.assert_called_once()
+
+    def test_recent_shutdown_without_confirmed_result_is_not_repeated(self):
+        self.head.snapshot.update(power='on', power_off_requested=True)
+        self.head.request.side_effect = lambda action, value: self.head.snapshot.update(power_readback_revision=1)
+        with patch.object(self.session, 'lookup_host_online', return_value=True):
+            self.assertIn('未重复', self.session.disconnect_after_power_off(shutdown=True))
+        self.head.request.assert_called_once_with('display-poll', 'power')
+        self.head.close.assert_not_called()
+
+    def test_live_incremental_readbacks_can_confirm_on_without_full_snapshot(self):
+        self.head.snapshot.update(power='on', host_fresh=True, power_off_requested=False)
+        clock = [10.]
+        def sleep(seconds): clock[0] += seconds
+        with patch.object(self.session, 'lookup_host_online', return_value=True), \
+             patch('softhead.server.monotonic', side_effect=lambda: clock[0]), \
+             patch('softhead.server.sleep', side_effect=sleep):
+            self.assertEqual(self.session.disconnect_after_power_off(shutdown=False), POWER_OFF_REQUIRED)
+        self.head.request.assert_called_once_with('display-poll', 'power')
+        self.head.close.assert_not_called()
+
+    def test_no_fresh_power_readback_never_sends_shutdown(self):
+        self.head.snapshot['power'] = 'on'
+        clock = [10.]
+        def sleep(seconds): clock[0] += seconds
+        with patch.object(self.session, 'lookup_host_online', return_value=True), \
+             patch('softhead.server.monotonic', side_effect=lambda: clock[0]), \
+             patch('softhead.server.sleep', side_effect=sleep):
+            self.assertIn('未发送电源', self.session.disconnect_after_power_off(shutdown=True))
+        self.head.request.assert_called_once_with('display-poll', 'power')
+        self.head.close.assert_not_called()
 
     def test_offline_idle_counts_from_last_activity(self):
         self.head.snapshot.update(host_fresh=False, lcd=['old', 'display'])

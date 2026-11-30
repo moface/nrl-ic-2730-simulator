@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="theme-color" content="#151918">
+  <title>IC-2730E · 手机机头</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="mobile.css">
+</head>
+<body class="mobile-page power-off mobile-ptt-collapsed" data-panel-mode="live">
+<div id="mobileLoading" role="status"><i></i><span>正在载入手机机头…</span></div>
+<div id="mobileApp" hidden>
+  <nav class="mobile-nav" aria-label="机头连接"><span class="mobile-nav-anchor" aria-hidden="true"></span></nav>
+  <main class="mobile-shell">
+    <div id="mobileRadioSlot"></div>
+    <section id="mobileDisplay" class="mobile-display" aria-label="IC-2730 液晶屏"><div class="mobile-display-heading"><div id="mobilePowerSlot"></div><div class="mobile-display-actions"><a href="./recordings.html" target="_blank" rel="noopener noreferrer" id="recordingLink" class="debug-link mobile-icon-link" aria-label="打开录音"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="12" r="4"/><circle cx="17" cy="12" r="4"/><path d="M7 16h10"/></svg><span>录音</span></a><a href="./operator.html" target="_blank" rel="noopener noreferrer" class="mobile-icon-link operator-link" aria-label="新窗口打开主控端">主控端</a><button type="button" id="mobileMicToggle" class="mobile-icon-link" aria-controls="mobileMicDrawer" aria-expanded="false" aria-label="打开手咪"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="16" rx="4"/><path d="M9 7h6M9 10h6M10 19v3h4v-3M9 14h1m4 0h1"/></svg><span>手咪</span></button></div></div><div id="mobileLcdSlot"></div></section>
+    <section id="mobilePrimary" class="mobile-primary" aria-label="左右主按键"><div class="mobile-band-group" data-mobile-band="0"><div class="mobile-band-heading"><span>LEFT <b>左段</b></span><em hidden>MAIN</em></div><div class="mobile-vol-slot"></div><div class="mobile-dial-slot"></div><div class="mobile-band-keys"></div></div><div class="mobile-band-group" data-mobile-band="1"><div class="mobile-band-heading"><span>RIGHT <b>右段</b></span><em hidden>MAIN</em></div><div class="mobile-vol-slot"></div><div class="mobile-dial-slot"></div><div class="mobile-band-keys"></div></div></section>
+    <section id="mobileSecondary" class="mobile-secondary" aria-label="次要按键"><div class="mobile-sql-row"></div><div class="mobile-function-row function-keys"></div></section>
+    <section class="mobile-audio-host" aria-label="音频控制"><div id="mobileAudioSlot"></div></section>
+    <section class="mobile-bottom-status" aria-label="机身与音频状态">
+      <div class="mobile-status-line"><div id="mobileReadbackSlot"></div><div id="mobileAudioStatusSlot"></div></div>
+      <div class="mobile-notice"><i aria-hidden="true"></i><button class="mobile-notice-info" type="button" aria-label="查看完整提示" title="查看完整提示">ⓘ</button><p id="notice" role="status" aria-live="polite">正在读取机身状态…</p></div>
+    </section>
+    <footer class="mobile-footer">BD1EMJ · IC-2730E · NRL NETWORK CONTROL</footer>
+  </main>
+  <aside id="mobileMicDrawer" class="mobile-mic-drawer" aria-label="HM-207 手咪" aria-hidden="true" inert><div class="mobile-drawer-heading"><span>HM-207 <small>遥控手咪</small></span><button id="mobileMicClose" type="button" aria-label="收起手咪">关闭 <span aria-hidden="true">×</span></button></div><div class="mobile-mic-scroll"><div id="mobileMicSlot"></div></div></aside>
+  <section id="mobilePttDock" class="mobile-ptt-dock is-collapsed" aria-label="悬浮 PTT"><div id="mobilePttTray" class="mobile-ptt-tray" inert aria-hidden="true"><div id="mobilePttSlot"></div></div><button id="mobilePttToggle" type="button" class="mobile-ptt-toggle" aria-controls="mobilePttTray" aria-expanded="false" aria-label="展开 PTT"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5"/></svg><span>PTT</span></button></section>
+</div>
+<div id="mobileLegacy" hidden><span class="mock-badge" aria-hidden="true"></span></div>
+<script>window.panelConnectionAvailable=true;window.panelIsLive=true;</script>
+<script type="module" src="mobile.mjs"></script>
+</body>
+</html>

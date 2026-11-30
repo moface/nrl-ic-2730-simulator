@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#171c19">
+  <title>IC-2730E-主控端</title>
+  <link rel="stylesheet" href="./operator/operator.css">
+</head>
+<body>
+<main class="operator-shell">
+  <header class="topbar"><div><h1>IC-2730E-主控端</h1></div><span id="machineStatus" class="machine-status" data-state="offline" role="status"><i></i><span>未联网</span></span></header>
+  <section class="radio-card" aria-label="MAIN 频道机头">
+    <div class="display-header"><span id="mainLabel">MAIN 频道</span><span id="station"></span></div>
+    <div id="mainScreen" class="lcd-screen" data-lit="false" role="img" aria-label="机身未开机"><div id="lcdContent"></div></div>
+    <p id="displayHint" class="display-hint">等待主机联网</p>
+  </section>
+  <div id="recordingStatus" class="recording-status" data-state="unknown" role="status"><i></i><span>录音状态待确认</span></div>
+  <section id="audioControls" class="audio-card" aria-label="监听与音量"></section>
+  <section class="transmit-card" aria-label="PTT 发射">
+    <div class="transmit-heading"><span>发射</span><span id="txState" class="tx-state" role="status">待机</span></div>
+    <button id="operatorPtt" class="ptt-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 11v2a6 6 0 0 0 12 0v-2M12 19v3M8 22h8"/></svg><span>按住 PTT 发射</span><kbd>空格</kbd></button>
+    <p id="pttStatus" class="ptt-status" role="status">按住发射，松手停止</p>
+  </section>
+  <p id="operatorNotice" class="operator-notice" role="status" hidden></p>
+  <footer>BD1EMJ <span>·</span> IC-2730E</footer>
+</main>
+<script type="module" src="./operator/operator.mjs"></script>
+</body>
+</html>

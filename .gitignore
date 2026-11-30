@@ -9,3 +9,6 @@ config/
 *password*.txt
 
 /recordings/
+
+# Optional local extensions and instance-specific source stay outside public commits.
+/local_plugins/

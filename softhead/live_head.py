@@ -9,7 +9,7 @@ from .nrl_endpoint import NrlEndpoint
 from .recording import receive_frequencies
 from .lcd import apply_patch, decode_patch, text_cells, frequency_candidate
 
-LEASE = 0.35
+LEASE = 1.2
 HOST_FRESH_TIMEOUT = 3
 DISPLAY_POLL_INTERVAL = 2
 TX_LIMIT = 60
@@ -98,6 +98,36 @@ def band_flags(primary, secondary):
             if secondary & 0x01:
                 labels.append('SKIP')
     return labels
+
+
+class ConnectionPowerQuery:
+    """Bounded status polling; the F0 handshake is reserved for explicit power-on."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.started = None
+        self.next_poll = 0
+        self.attempts = 0
+        self.phase = 'waiting-network'
+
+    def tick(self, now, send):
+        if self.phase == 'confirmed':
+            return
+        if self.started is None:
+            self.started = now
+            self.phase = 'querying'
+        if now - self.started >= 3.4:
+            self.phase = 'timeout'
+            return
+        if self.attempts < 4 and now >= self.next_poll:
+            send(6, WakeHandshake.POLL)
+            self.attempts += 1
+            self.next_poll = now + .8
+
+    def observe(self, power, last_display):
+        if self.started is not None and last_display >= self.started and power in ('on', 'off'):
+            self.phase = 'confirmed'
 
 
 class WakeHandshake:
@@ -350,11 +380,15 @@ class Ptt:
         self.releases = deque()
         self.audio = deque(maxlen=12)
         self.next_audio = 0
+        self.last_stop = None
+        self.confirmed = False
 
     def start(self, token, now):
         if self.owner or token in self.closed:
             raise ValueError('PTT 尚未就绪')
         self.releases.clear()
+        self.last_stop = None
+        self.confirmed = False
         self.owner = token
         self.session_id = sha256(token.encode()).hexdigest()
         self.deadline = now + LEASE
@@ -370,14 +404,19 @@ class Ptt:
     def feed(self, token, frames, now):
         self.tick(now)
         if self.owner != token:
-            raise ValueError('PTT 已释放，请重新按下')
+            reason = self.last_stop[1] if self.last_stop and self.last_stop[0] == token else None
+            detail = {'audio-timeout': f'音频上传中断超过 {LEASE:g} 秒',
+                      'host-feedback-timeout': '机身回传超过 3 秒未到达',
+                      'nrl-offline': 'NRL 连接中断', 'tx-limit': '达到连续发射时限'}.get(reason)
+            raise ValueError(f'PTT 已释放（{detail}），请重新按下' if detail else 'PTT 已释放，请重新按下')
         self.deadline = min(now + LEASE, self.limit)
         self.audio.extend(frames)
 
-    def stop(self, token, now):
+    def stop(self, token, now, reason='released'):
         self.closed.append(token)
         if token != self.owner:
             return
+        self.last_stop = (token, reason)
         self.owner = None
         self.session_id = None
         self.audio.clear()
@@ -386,7 +425,7 @@ class Ptt:
 
     def tick(self, now):
         if self.owner and now >= self.deadline:
-            self.stop(self.owner, now)
+            self.stop(self.owner, now, 'tx-limit' if now >= self.limit else 'audio-timeout')
         while self.releases and self.releases[0] <= now:
             self.releases.popleft()
             for packet in RELEASE:
@@ -409,9 +448,10 @@ class Ptt:
 def empty_snapshot(allow_tx=False):
     return {
         'online': False, 'lcd': ['??????????'] * 2, 'tx': False, 'power': 'unknown',
-        'busy': False, 'host_fresh': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
+        'busy': False, 'host_fresh': False, 'power_query': 'waiting-network', 'tx_confirmed': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
         'meter': [None, None], 'meter_bytes': [None, None], 'flags': [[], []], 'volume_targets': {}, 'sql_targets': {},
         'dial_ready': False, 'locked': None, 'wake_phase': None, 'wake_result': None,
+        'power_readback_revision': 0, 'power_off_requested': False,
     }
 
 
@@ -459,37 +499,14 @@ class LiveHead:
         self.dial_counts = None
         self.dial_sync = None
         self.dial_sync_result = None
-        self.dial_sync_wait = None
-        self.auto_sync_candidate = None
         self.wake = None
         self.wake_result = None
+        self.last_power_off = None
+        self.last_power_off_revision = 0
+        self.power_readback_revision = 0
         self.snapshot = empty_snapshot(allow_tx)
         self.worker = Thread(target=self.run, daemon=True)
         self.worker.start()
-
-    def auto_sync(self, cells, now, eligible):
-        self.dial_sync_wait = None
-        if self.dial_counts is not None or self.dial_sync is not None or self.dial_sync_result is not None:
-            self.auto_sync_candidate = None
-            return
-        self.dial_sync_wait = '等待机身稳定回显'
-        if not eligible:
-            self.auto_sync_candidate = None
-            return
-        try:
-            candidate = DialSync(cells, now)
-        except ValueError as error:
-            self.dial_sync_wait = str(error)
-            self.auto_sync_candidate = None
-            return
-        signature = (tuple(candidate.original), tuple(candidate.flags))
-        if self.auto_sync_candidate is None or self.auto_sync_candidate[0] != signature:
-            self.auto_sync_candidate = (signature, now)
-            return
-        if now - self.auto_sync_candidate[1] >= .8:
-            self.dial_sync = candidate
-            self.dial_sync_wait = None
-            self.auto_sync_candidate = None
 
     def request(self, action, value):
         reply = Queue(maxsize=1)
@@ -523,9 +540,9 @@ class LiveHead:
                     self.recorder.submit(())
 
     def loop(self, endpoint, ptt):
-        next_beat = next_display_poll = last_display = last_host = 0
+        next_beat = next_display_poll = next_tx_poll = last_display = last_host = 0
         pending_power = None
-        synchronized_session = False
+        power_query = ConnectionPowerQuery()
         cells = [None] * 32
         scheduled = deque()
         was_on = False
@@ -534,24 +551,29 @@ class LiveHead:
             now = monotonic()
             packet = None
             try:
-                if ptt.owner and (not endpoint.online or now - last_host >= HOST_FRESH_TIMEOUT):
-                    ptt.stop(ptt.owner, now)
+                if ptt.owner and (not endpoint.online or
+                                  (not ptt.confirmed and now - last_host >= HOST_FRESH_TIMEOUT)):
+                    ptt.stop(ptt.owner, now, 'nrl-offline' if not endpoint.online else 'host-feedback-timeout')
                 ptt.tick(now)
                 if now >= next_beat:
-                    endpoint.heartbeat(4 if ptt.owner else 0)
                     next_beat = now + 2
+                    endpoint.heartbeat(4 if ptt.owner else 0)
                 if not endpoint.online:
-                    synchronized_session = False
+                    power_query.reset()
                     self.dial_counts = None
-                elif not synchronized_session and not scheduled and self.wake is None and self.dial_sync is None and not ptt.owner and not ptt.releases:
-                    endpoint.send(6, WakeHandshake.PROBE)
-                    synchronized_session = True
+                elif power_query.phase != 'confirmed' and not scheduled and self.wake is None and self.dial_sync is None and not ptt.owner and not ptt.releases:
+                    power_query.tick(now, endpoint.send)
                 elif (was_on and now >= next_display_poll and now - last_host >= DISPLAY_POLL_INTERVAL
                       and not scheduled and not pending_power and self.wake is None
                       and not ptt.owner and not ptt.releases):
                     # An idle display may send no updates until the next panel action.
                     next_display_poll = now + DISPLAY_POLL_INTERVAL
                     endpoint.send(6, WakeHandshake.POLL)
+                # Until this press receives an actual TX patch, query readback
+                # before the confirmation deadline, retaining NRL transmit status.
+                if ptt.owner and not ptt.confirmed and endpoint.online and now - last_host >= 1 and now >= next_tx_poll:
+                    next_tx_poll = now + 1
+                    endpoint.send(6, WakeHandshake.POLL, 4)
                 if scheduled and scheduled[0][0] <= now:
                     _, payload = scheduled.popleft()
                     endpoint.send(6, payload)
@@ -566,9 +588,13 @@ class LiveHead:
                     frame = decode_patch(packet.payload.hex(), 32)
                     if frame and frame['kind'] == 'patch':
                         apply_patch(cells, frame)
+                        if frame['offset'] <= 3 and frame['offset'] + len(frame['data']) >= 27:
+                            self.power_readback_revision += 1
                         for side, offset in enumerate((0x0e, 0x1c)):
                             if frame['offset'] <= offset < frame['offset'] + len(frame['data']) and cells[offset] & 0x40:
                                 tx_seen[side] = now
+                                if ptt.owner:
+                                    ptt.confirmed = True
                         last_display = now
                         if self.wake is not None:
                             display = [text_cells(cells, offset) for offset in (3, 17)]
@@ -588,9 +614,13 @@ class LiveHead:
             elif now - last_host < 30 and lcd == [' ' * 10] * 2:
                 power = 'off'
                 was_on = False
-            elif last_display and now - last_host < 30 and (was_on or any(frequency_candidate(text) for text in lcd)):
+            elif last_display and (now - last_host < 30 or ptt.owner and ptt.confirmed) and (was_on or any(frequency_candidate(text) for text in lcd) or
+                    all('?' not in text for text in lcd) and any(text.strip() for text in lcd)):
                 power = 'on'
                 was_on = True
+            power_query.observe(power, last_display)
+            if power_query.phase != 'confirmed':
+                power = 'unknown'
             host_fresh = now - last_host < HOST_FRESH_TIMEOUT
             if pending_power and not scheduled:
                 target, deadline = pending_power
@@ -612,11 +642,6 @@ class LiveHead:
                 self.dial_counts = None
                 cells[0x1f] = None
                 self.dial_sync_result = None
-                self.auto_sync_candidate = None
-            self.auto_sync(cells, now, endpoint.online and power == 'on' and host_fresh and
-                           not scheduled and not pending_power and self.wake is None and
-                           not ptt.owner and not ptt.releases and
-                           not any(cells[i] is not None and cells[i] & 64 for i in (14, 28)))
             if self.dial_sync is not None:
                 self.dial_sync.tick(now, endpoint.send, endpoint.online, host_fresh and power == 'on',
                                     bool(ptt.owner) or any(cells[i] is not None and cells[i] & 64 for i in (14, 28)))
@@ -647,10 +672,13 @@ class LiveHead:
                              'meter': meter, 'meter_bytes': meter_bytes, 'flags': flags, 'locked': locked, 'dial_ready': self.dial_counts is not None, 'volume_targets': self.volume_targets.copy(),
                              'sql_targets': self.sql_targets.copy(),
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,
-                             'dial_sync_phase': (self.dial_sync.phase if self.dial_sync else self.dial_sync_wait) if power == 'on' else None, 'dial_sync_result': self.dial_sync_result,
+                             'dial_sync_phase': self.dial_sync.phase if self.dial_sync and power == 'on' else None, 'dial_sync_result': self.dial_sync_result,
                              'busy': bool(scheduled or pending_power or self.wake or self.dial_sync), 'tx': bool(ptt.owner),
-                             'host_fresh': host_fresh, 'tx_enabled': self.allow_tx,
-                             'tx_releasing': bool(ptt.releases), 'tx_session': ptt.session_id}
+                             'host_fresh': host_fresh, 'power_query': power_query.phase, 'tx_confirmed': bool(ptt.owner and ptt.confirmed), 'tx_enabled': self.allow_tx,
+                             'power_readback_revision': self.power_readback_revision,
+                             'power_off_requested': self.last_power_off is not None and now - self.last_power_off < 30 and self.power_readback_revision <= self.last_power_off_revision and power != 'off',
+                             'tx_releasing': bool(ptt.releases), 'tx_session': ptt.session_id,
+                             'tx_end_reason': ptt.last_stop[1] if ptt.last_stop else None}
             try:
                 queued, action, value, reply = self.requests.get_nowait()
             except Empty:
@@ -660,11 +688,6 @@ class LiveHead:
                     raise ValueError('操作已过期')
                 if (pending_power or self.wake is not None or self.dial_sync is not None) and action != 'tx-stop':
                     raise ValueError('正在同步调谐计数' if self.dial_sync else '等待机身电源回传')
-                unlocking = action == 'key-hold' and value == 'menu' and bool(cells[31] is not None and cells[31] & 8)
-                exiting = action == 'mic' and value == 'clr'
-                if power == 'on' and self.dial_counts is None and action not in (
-                        'power', 'power-on-levels', 'dial-sync', 'tx-stop') and not (unlocking or exiting):
-                    raise ValueError('正在等待调谐同步，恢复原频率／信道和 MAIN 后才能操作')
                 if action == 'dial-sync':
                     if (value != 'start' or power != 'on' or not endpoint.online or not host_fresh or
                             scheduled or ptt.owner or ptt.releases or
@@ -675,7 +698,7 @@ class LiveHead:
                     self.dial_sync_result = None
                 else:
                     self.act(action, value, now, endpoint, ptt, scheduled, power, host_fresh)
-                if action == 'power' and value in ('off', 'recover-off') and scheduled:
+                if action in ('power', 'power-off-safe') and value in ('off', 'recover-off') and scheduled:
                     pending_power = ('off', now + 10)
                 reply.put_nowait(None)
             except (OSError, ValueError) as error:
@@ -691,6 +714,18 @@ class LiveHead:
             token, frames = value
             ptt.feed(token, frames, now)
             return
+        if action == 'display-poll' and value == 'power':
+            if scheduled or ptt.owner or ptt.releases or self.wake is not None:
+                raise ValueError('机身正在操作，请稍后确认电源状态')
+            endpoint.send(6, WakeHandshake.POLL)
+            return
+        if action == 'power-off-safe' and value == 'off':
+            if power == 'off':
+                return
+            last_off = getattr(self, 'last_power_off', None)
+            if last_off is not None and now - last_off < 30 and getattr(self, 'power_readback_revision', 0) <= getattr(self, 'last_power_off_revision', 0):
+                raise ValueError('刚刚已发送关机指令，未重复发送电源指令；请等关机回显或直接脱网')
+            action = 'power'
         if action == 'ptt-sync':
             if not self.allow_tx or power != 'on' or scheduled or ptt.owner:
                 raise ValueError('机身暂时无法查询状态，请稍后重新按住 PTT')
@@ -711,7 +746,7 @@ class LiveHead:
             scheduled.append((now + duration, bytes((0xfe, offset, 0, 0xfd))))
         elif action == 'dial' and value in DIAL_STEPS and power == 'on':
             if self.dial_counts is None:
-                raise ValueError('左右调谐计数未同步，请从调试页开机')
+                raise ValueError('调谐旋钮未同步，请在面板点击「一键关机再开」恢复')
             side, direction = DIAL_STEPS[value]
             count = (self.dial_counts[side] + direction) & 0xff
             endpoint.send_control(encode_control_bytes(0x10 + side, (count,)))
@@ -731,6 +766,7 @@ class LiveHead:
             if action == 'power-on-levels':
                 validate_startup_levels(value)
             if power != 'on':
+                self.last_power_off = None
                 self.wake_result = None
                 self.wake = WakeHandshake(now, value if action == 'power-on-levels' else None)
         elif action == 'power' and value in ('off', 'recover-off'):
@@ -741,6 +777,8 @@ class LiveHead:
             if value == 'off' and power != 'on':
                 raise ValueError('需确认机身已开机才能关机')
             self.wake_result = None
+            self.last_power_off = now
+            self.last_power_off_revision = getattr(self, 'power_readback_revision', 0)
             scheduled.extend(((now, bytes.fromhex('fe16440000fd')),
                               (now + 1.2, WakeHandshake.RELEASE)))
         else:

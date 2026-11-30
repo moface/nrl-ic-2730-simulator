@@ -62,6 +62,54 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/softhead/debug/panel-live.mjs', cookie=cookie)[0], 200)
         self.assertEqual(self.request('/softhead/debug/live/state', cookie=cookie + '0')[0], 401)
 
+    def test_mobile_login_returns_to_mobile_and_reuses_control_session(self):
+        status, _, body = self.request('/softhead/mobile.html')
+        self.assertEqual(status, 200)
+        self.assertIn(b'autocomplete="current-password"', body)
+        status, headers, _ = self.request('/softhead/mobile.html', login='test-only-password')
+        self.assertEqual(status, 303)
+        self.assertEqual(headers['Location'], '/softhead/mobile.html')
+        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        status, _, body = self.request('/softhead/mobile.html', cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="mobilePttDock"', body)
+        self.assertEqual(self.request('/softhead/debug/live/state', cookie=cookie)[0], 200)
+
+    def test_audio_without_denoise_parameter_is_raw_and_parameter_selects_speex(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        _, headers, _ = self.request('/softhead/?mode=live', login='test-only-password')
+        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        for denoised in (False, True):
+            with self.subTest(denoised=denoised):
+                stop = Event()
+                frame = bytes([0xa0]) * 100
+                class Queue:
+                    def get(self, timeout):
+                        stop.set()
+                        return frame
+                listeners = Mock()
+                listeners.subscribe.return_value = Queue()
+                head = SimpleNamespace(audio=listeners, stop_event=stop)
+                self.server.live = SimpleNamespace(active=head, expire_idle=lambda: None)
+                processor = Mock()
+                processor.push.return_value = [bytes([0xb0]) * 100]
+                with patch('softhead.server.SpeexDenoise', return_value=processor) as factory:
+                    path = '/softhead/debug/audio' + ('?denoise=speex&suppression=-18' if denoised else '')
+                    status, _, body = self.request(path, cookie=cookie)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body, b'\x01' + (bytes([0xb0]) * 100 if denoised else frame))
+                    if denoised:
+                        factory.assert_called_once_with(-18)
+                        processor.push.assert_called_once_with(frame)
+                        processor.close.assert_called_once()
+                    else:
+                        factory.assert_not_called()
+                        processor.push.assert_not_called()
+                listeners.unsubscribe.assert_called_once()
+
     def test_configurable_distinct_device_identity(self):
         options = {'enabled': True, 'host': 'nrl.example.org', 'callsign': 'N0CALL',
                    'client_ssid': 19, 'host_ssid': 5, 'hardware_panel_ssids': [6]}

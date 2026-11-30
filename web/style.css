@@ -217,3 +217,5 @@ body[data-panel-mode="live"] .mic-feedback{display:none}
 
 .sync-radio{padding:5px 10px;border:1px solid #d4b565;border-radius:5px;color:#f2dcab;background:#443720;white-space:nowrap;cursor:pointer}
 .sync-radio:disabled{opacity:.55;cursor:wait}
+
+.scan-range-blink{animation:blink 1s step-end infinite}

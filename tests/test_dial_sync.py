@@ -110,46 +110,72 @@ class DialSyncTests(unittest.TestCase):
         self.assertEqual(len(radio.calls), count)
 
 
-class AutomaticDialSyncTests(unittest.TestCase):
-    def head(self):
+class PassiveDialCountTests(unittest.TestCase):
+    def run_passive(self, scanning=False, operation=None):
+        from queue import Queue
+        from threading import Event
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from softhead.live_head import Ptt, WakeHandshake, empty_snapshot
+
         head = object.__new__(LiveHead)
-        head.dial_counts = None
-        head.dial_sync = None
-        head.dial_sync_result = None
-        head.dial_sync_wait = None
-        head.auto_sync_candidate = None
-        return head
+        head.stop_event = Event()
+        head.requests = Queue()
+        head.audio = SimpleNamespace(publish=lambda frame: None)
+        head.volume_targets, head.sql_targets = {}, {}
+        head.dial_counts = head.dial_sync = head.dial_sync_result = None
+        head.wake = head.wake_result = None
+        head.last_power_off = None
+        head.last_power_off_revision = head.power_readback_revision = 0
+        head.recorder = None
+        head.allow_tx = False
+        head.snapshot = empty_snapshot()
+        radio = Radio(memory=False)
+        reply = Queue()
 
-    def test_requires_stable_display_before_starting(self):
-        head, radio = self.head(), Radio(memory=True)
-        head.auto_sync(radio.cells, 0, True)
-        head.auto_sync(radio.cells, .4, True)
-        self.assertIsNone(head.dial_sync)
-        radio.channel[0] += 1
-        radio.paint()
-        head.auto_sync(radio.cells, .5, True)
-        head.auto_sync(radio.cells, 1, True)
-        self.assertIsNone(head.dial_sync)
-        head.auto_sync(radio.cells, 1.4, True)
-        self.assertIsInstance(head.dial_sync, DialSync)
+        class Endpoint:
+            online = True
+            now = 10.
+            sent = []
+            submitted = False
 
-    def test_does_not_retry_failed_sync_or_run_during_tx(self):
-        head, radio = self.head(), Radio(memory=True)
-        head.auto_sync(radio.cells, 0, False)
-        head.auto_sync(radio.cells, 2, False)
-        self.assertIsNone(head.dial_sync)
-        head.dial_sync_result = 'failed'
-        head.auto_sync(radio.cells, 3, True)
-        head.auto_sync(radio.cells, 4, True)
-        self.assertIsNone(head.dial_sync)
+            def heartbeat(self, status): pass
 
-    def test_locked_panel_waits_for_unlock(self):
-        head, radio = self.head(), Radio(memory=True)
-        radio.cells[31] = 8
-        head.auto_sync(radio.cells, 0, True)
-        head.auto_sync(radio.cells, 2, True)
-        self.assertIsNone(head.dial_sync)
-        radio.cells[31] = 0
-        head.auto_sync(radio.cells, 3, True)
-        head.auto_sync(radio.cells, 4, True)
-        self.assertIsInstance(head.dial_sync, DialSync)
+            def send(self, kind, payload, *args): self.sent.append(payload)
+
+            def send_control(self, payload): self.send(6, payload)
+
+            def receive(self):
+                self.now += .05
+                if scanning:
+                    radio.frequency[0] += 5000
+                    radio.paint()
+                if operation and self.now > 11 and not self.submitted:
+                    head.requests.put((self.now, *operation, reply))
+                    self.submitted = True
+                if self.now >= 14: head.stop_event.set()
+                return SimpleNamespace(kind=6, payload=bytes([254, 0, *radio.cells, 253]))
+
+        endpoint = Endpoint()
+        with patch('softhead.live_head.monotonic', side_effect=lambda: endpoint.now):
+            head.loop(endpoint, Ptt(endpoint.send))
+        return head, endpoint.sent, reply
+
+    def test_stable_and_scanning_displays_never_start_automatic_probe(self):
+        from softhead.live_head import WakeHandshake
+        for scanning in (False, True):
+            with self.subTest(scanning=scanning):
+                head, sent, _ = self.run_passive(scanning)
+                self.assertEqual(head.snapshot['power'], 'on')
+                self.assertFalse(head.snapshot['dial_ready'])
+                self.assertFalse(head.snapshot['busy'])
+                self.assertIsNone(head.snapshot['dial_sync_phase'])
+                self.assertTrue(all(frame in (WakeHandshake.PROBE, WakeHandshake.POLL) for frame in sent))
+
+    def test_missing_dial_count_does_not_block_volume_but_blocks_dial(self):
+        head, _, reply = self.run_passive(operation=('volume-left', 17))
+        self.assertIsNone(reply.get_nowait())
+        self.assertEqual(head.volume_targets['volume-left'], 17)
+        head, sent, reply = self.run_passive(operation=('dial', 'left-up'))
+        self.assertIn('一键关机再开', reply.get_nowait())
+        self.assertTrue(all(frame[1] not in (16, 17) for frame in sent))
