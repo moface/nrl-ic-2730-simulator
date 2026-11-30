@@ -10,12 +10,12 @@ from softhead.extensions import Extension, load_extension
 
 
 class ExtensionTests(unittest.TestCase):
-    def test_disabled_by_default_and_no_implicit_profile_loading(self):
+    def test_disabled_by_default_and_configuration_passthrough(self):
         ext = load_extension({}, Path('.'), core)
         self.assertIs(type(ext), Extension)
         self.assertIsNone(ext.client)
         self.assertEqual(ext.assets, {})
-        config = {'profiles': {'sample': {}}}
+        config = {'custom_settings': {'sample': {}}}
         self.assertIs(ext.prepare_config(config), config)
 
     def test_explicit_extension_fails_closed(self):

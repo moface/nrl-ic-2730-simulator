@@ -62,9 +62,9 @@ def setup(config, directory):
 
 def operator_auth(config, directory):
     options = config.get('operator_auth', {})
-    username = options.get('username', 'by1bj')
+    username = options.get('username', 'operator')
     password = ((directory / options['password_file']).read_text().rstrip('\r\n')
-                if options.get('password_file') else options.get('password', 'by1bj'))
+                if options.get('password_file') else options.get('password', 'operator'))
     if not isinstance(password, str) or len(password) < 5:
         raise ValueError('主控端密码至少 5 位')
     return username, password.encode()

@@ -294,7 +294,7 @@ class PreviewServer(ThreadingHTTPServer):
     tls = None
     authorization = None
 
-    operator_authorization = b'by1bj'
+    operator_authorization = b'operator'
 
     def recording_indicator(self):
         recorder = getattr(self, 'recorder', None)
@@ -854,8 +854,6 @@ def main():
         config = load_config(args.config) if args.config.exists() or args.config != Path('config.toml') else {}
         extension = load_extension(config, args.config.parent, sys.modules[__name__])
         base_config = extension.prepare_config(config)
-        if 'profiles' in base_config:
-            parser.error('此公开版本仅支持单套 [nrl] 配置，请使用 config.example.toml 配置')
         web, nrl, bind, port, origin, proxies, hosts, username, password, identity = setup(base_config, args.config.parent)
         _, operator_password = operator_auth(config, args.config.parent)
         tls = None

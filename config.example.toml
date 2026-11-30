@@ -29,5 +29,5 @@ offline_idle_seconds = 300
 
 
 [operator_auth]
-# 简版主控端独立密码，默认 by1bj。至少 5 位；建议使用密码文件。
+# 简版主控端独立密码，至少 5 位；建议使用密码文件。
 # password_file = "operator-password.txt"

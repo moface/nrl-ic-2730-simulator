@@ -80,14 +80,6 @@ py -3 -m softhead.server
 
 机身关机并超过 `offline_idle_seconds` 未操作时，软机头会停止 NRL 心跳。关机时可提前设置音量和静噪，刷新网页恢复 VOL 5、SQL 15。
 
-## HTTPS 远程访问
-
-在 `[web]` 设置 `public_origin`（包含实际 HTTPS 端口），并配置 `tls_cert` 和 `tls_key`，或由反向代理终止 TLS 并设置 `trusted_proxies` 为代理连接后端时使用的来源 IP。反代应保留公网 Host、Origin、Cookie 和原始路径，关闭音频响应缓冲，读取超时至少 30 秒。参考 [Nginx 片段](deploy/nginx.conf.example)。网页登录只输入密码，使用 `[auth].password_file` 或 `[auth].password`；旧配置中的 `username` 保留兼容，但不再参与登录校验。建议使用独立密码文件，完整版 HTTPS 密码至少 8 位。配置文件中的相对路径以配置文件目录为准。
-
-默认本机 HTTP 仅监听回环地址。若明确需要无鉴权的内网 HTTP，可配置精确的 `allowed_hosts`（包括端口），并用防火墙限定访问范围。浏览器麦克风需要可信 HTTPS 或本机回环地址。
-
-Docker 远程部署时，在 `config/config.toml` 设置 HTTPS 相关选项。使用反代时，应让后端端口只对代理可达。若需修改宿主机监听，可设置 `SOFTHEAD_BIND` 和 `SOFTHEAD_PORT`。容器内端口保持 `8787`，对外 HTTPS 端口由反代决定。若映射到其他本地 HTTP 端口，也要在 `allowed_hosts` 加入实际访问的 Host 和端口。挂载配置和密码文件必须能由容器的非 root 用户读取，可用 `SOFTHEAD_UID` 和 `SOFTHEAD_GID` 调整。
-
 ## 开发
 
 `softhead/` 是 Python 桥接，`web/` 是免构建的静态前端，`tests/` 是本地回环测试。运行 `python -m unittest discover -s tests`。真机功能以 NRL2730 兼容情况为准。仓库发布范围是程序和通用样例，固件、抓包、凭据和实际台站配置由部署者自行保管。
@@ -154,7 +146,7 @@ iPhone Safari 使用媒体播放通路和音频会话切换，操作时尝试唤
 
 主控端共用完整版当前 NRL 连接和 MAIN 频道，不另建一个 NRL 设备。只显示 MAIN 半屏液晶、未联网/联网未开机/开机状态、接收和发射音频电平、播放音量、只读录音状态以及按住发射的 PTT。实际 TX 回显到达后液晶转为醒目红色，松开 PTT 或空格停止发射。机身需先从完整版联网、开机；PTT 仍由 `[nrl].allow_tx` 决定是否可用。
 
-主控端默认密码为 `by1bj`，独立于完整版。可在配置中指定另一个密码文件：
+主控端使用独立于完整版的密码，可在配置中指定密码文件：
 
 ```toml
 [operator_auth]
@@ -170,20 +162,3 @@ password_file = "operator-password.txt"
 本次按压只有收到实际 TX 位回传才算确认，旧缓存或上一轮 TX 不算。确认前机身回传中断仍按保护流程释放；确认后，电台显示不再变化本身不会触发“超过 3 秒”误释放。麦克风上传中断超过 1.2 秒、NRL 连接中断、松手/失焦/关闭页面或达到 `tx_limit_seconds` 仍会触发释放。连续发射上限默认 60 秒，可配置为 1–600 秒。
 
 UDP 接入及 HTTP/HTTPS 设备状态查询共用 10 分钟 DNS 缓存，合并并发解析，连接失败主动刷新并有限重试。HTTPS 保留原域名的 SNI 和证书验证。缓存的是域名解析结果，不是设备在线状态。
-
-本公开版本只支持单套 `[nrl]`，不包含多配置下拉框、自动发现、跨实例身份锁或具体台站的部署配置。多个页面共用一条后端连接；关闭某个浏览器页面不会自动让后端脱网，需使用“脱网”或等待已有闲置规则生效。
-
-
-## 可选本地扩展
-
-单套 `[nrl]` 是基础模式，不需要插件。程序提供显式扩展接口，可加载本机安装的 Python 扩展包；没有配置 `[extension]` 时不导入任何扩展，也不会出现配置选择器。
-
-```toml
-[extension]
-module = "your_local_extension"
-# path = "plugins"  # 可选，模块搜索目录，相对本配置文件；也可用绝对路径。
-```
-
-扩展是本机 Python 代码，只加载自己信任的包。模块实现 `create_extension(config, directory, core)` 并返回 `softhead.extensions.Extension` 子类，可扩展配置校验、服务初始化、状态/动作钩子及前端资源。静态资源名只能是平面文件名，仍需经过基础服务的鉴权；主控端权限检查和基础 PTT 令牌保护继续由核心执行。
-
-多套配置等附加功能封装为独立的本地扩展，未随公开仓库或默认 Docker 镜像分发；本仓库的 `local_plugins/` 默认被 Git 忽略。扩展的录音、选择器及身份锁不复制核心的电台控制、音频或 PTT 实现。关闭浏览器不卸载扩展或关闭后端连接。移除扩展前应让其连接脱网，并把配置改回单套 `[nrl]` 后重启程序。

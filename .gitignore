@@ -10,5 +10,5 @@ config/
 
 /recordings/
 
-# Optional local extensions and instance-specific source stay outside public commits.
+# Local development additions.
 /local_plugins/

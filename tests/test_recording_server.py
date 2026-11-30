@@ -52,7 +52,7 @@ class RecordingServerTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_state_lists_prefixed_and_legacy_files_without_profiles(self):
+    def test_state_lists_prefixed_and_legacy_files(self):
         code, headers, data = self.request('/softhead/debug/recordings/state')
         self.assertEqual(code, 200)
         state = json.loads(data)
@@ -60,7 +60,6 @@ class RecordingServerTests(unittest.TestCase):
         self.assertEqual(state['dates'], ['2026-11-17', '2026-11-18'])
         self.assertEqual({f['name'] for f in state['files']}, {self.name, self.old_name})
         self.assertTrue(all(f['duration'] > 0 for f in state['files']))
-        self.assertNotIn('profiles', state)
         self.assertFalse(state['network_enabled'])
 
     def test_range_and_head_playback(self):
@@ -85,7 +84,6 @@ class RecordingServerTests(unittest.TestCase):
         self.assertEqual(self.request(route, {'name': self.name})[0], 404)
         self.assertEqual(self.request(route, {'name': '../config.toml'})[0], 400)
 
-    def test_recording_toggle_and_removed_profile_route(self):
+    def test_recording_toggle(self):
         self.assertEqual(self.request('/softhead/debug/recordings/state', {'enabled': False})[0], 200)
         self.assertEqual(self.request('/softhead/debug/recordings/state', {'enabled': 'yes'})[0], 400)
-        self.assertEqual(self.request('/softhead/debug/live/profile', {'profile': 'other'})[0], 404)

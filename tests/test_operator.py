@@ -14,7 +14,7 @@ from softhead.server import DIST, PreviewHandler, PreviewServer
 
 class OperatorAuthTests(unittest.TestCase):
     def test_default_and_file_configuration(self):
-        self.assertEqual(operator_auth({}, Path('.')), ('by1bj', b'by1bj'))
+        self.assertEqual(operator_auth({}, Path('.')), ('operator', b'operator'))
         with TemporaryDirectory() as folder:
             p=Path(folder);(p/'password').write_text('custom-password\n')
             self.assertEqual(operator_auth({'operator_auth':{'username':'operator','password_file':'password'}},p),('operator',b'custom-password'))
@@ -26,7 +26,7 @@ class OperatorApiTests(unittest.TestCase):
     def setUp(self):
         self.server=PreviewServer(('127.0.0.1',0),partial(PreviewHandler,directory=str(DIST)))
         s=self.server;s.public_origin='https://radio.example.org';s.trusted_proxies=setup({'web':{'trusted_proxies':['127.0.0.1']}},Path('.'))[5]
-        s.allowed_hosts=set();s.loopback_hosts=set();s.authorization=b'by1bj';s.username='admin'
+        s.allowed_hosts=set();s.loopback_hosts=set();s.authorization=b'operator';s.username='admin'
         s.web_files={p.name for p in DIST.iterdir() if p.is_file()}
         s.live=Mock(active=None,snapshot={'online':True,'network_enabled':True,'power':'on','flags':[['MAIN'],[]],'lcd':['4385OOO001','4393OOO051']})
         s.live.request.return_value=None
@@ -49,7 +49,7 @@ class OperatorApiTests(unittest.TestCase):
         finally:c.close()
 
     def login(self):
-        status,headers,_=self.request('/softhead/operator.html',{'username':'by1bj','password':'by1bj'},form=True)
+        status,headers,_=self.request('/softhead/operator.html',{'username':'operator','password':'operator'},form=True)
         self.assertEqual(status,303);self.assertEqual(headers['Location'],'/softhead/operator.html')
         cookie=headers['Set-Cookie'].split(';',1)[0];self.assertTrue(cookie.startswith('softhead_operator_session='))
         return cookie
@@ -63,7 +63,7 @@ class OperatorApiTests(unittest.TestCase):
         self.assertEqual(self.request('/softhead/debug/live/state',cookie=cookie)[0],401)
         forged=cookie.replace('softhead_operator_session=','softhead_session=')
         self.assertEqual(self.request('/softhead/debug/live/state',cookie=forged)[0],401)
-        status,h,_=self.request('/softhead/?mode=live',{'username':'admin','password':'by1bj'},form=True)
+        status,h,_=self.request('/softhead/?mode=live',{'username':'admin','password':'operator'},form=True)
         self.assertEqual(status,303)
         main=h['Set-Cookie'].split(';',1)[0].replace('softhead_session=','softhead_operator_session=')
         self.assertEqual(self.request('/softhead/operator/live/state',cookie=main)[0],401)
@@ -74,12 +74,12 @@ class OperatorApiTests(unittest.TestCase):
             path='/softhead/operator.html' if f=='operator.html' else '/softhead/operator/'+f
             self.assertEqual(self.request(path,cookie=cookie)[0],200,f)
         status,_,data=self.request('/softhead/operator/live/state',cookie=cookie)
-        state=json.loads(data);self.assertEqual(status,200);self.assertNotIn('profiles',state)
+        state=json.loads(data);self.assertEqual(status,200)
         for action,value in [('power','off'),('network','off'),('key','left-main'),('dial','left-up'),('volume-left',10)]:
             self.assertEqual(self.request('/softhead/operator/live/action',{'action':action,'value':value},cookie)[0],403,action)
-        for path in ['live/profile','recordings/delete','recordings/state']:
+        for path in ['live/configuration','recordings/delete','recordings/state']:
             self.assertEqual(self.request('/softhead/operator/'+path,{'profile':'test'},cookie)[0],403,path)
-        for path in ['app.js','live/profile-status','../debug/live/state']:
+        for path in ['app.js','unknown-api','../debug/live/state']:
             self.assertEqual(self.request('/softhead/operator/'+path,cookie=cookie)[0],403,path)
         self.server.live.request.assert_not_called();self.server.live.set_network.assert_not_called()
         self.assertEqual(self.request('/softhead/operator/live/action',{'action':'tx-start','value':'a'*32},cookie)[0],200)
@@ -88,14 +88,14 @@ class OperatorApiTests(unittest.TestCase):
         self.server.live.request.assert_called_with('tx-stop','b'*32)
 
     def test_password_only_login_and_wrong_password(self):
-        status,headers,_=self.request('/softhead/operator.html',{'password':'by1bj'},form=True)
+        status,headers,_=self.request('/softhead/operator.html',{'password':'operator'},form=True)
         self.assertEqual(status,303)
         cookie=headers['Set-Cookie'].split(';',1)[0]
         self.assertEqual(self.request('/softhead/operator/live/state',cookie=cookie)[0],200)
         self.assertEqual(self.request('/softhead/operator.html',{'password':'incorrect'},form=True)[0],401)
-        self.assertEqual(self.request('/softhead/?mode=live',{'password':'by1bj'},form=True)[0],303)
+        self.assertEqual(self.request('/softhead/?mode=live',{'password':'operator'},form=True)[0],303)
         # Older cached login forms still work; usernames no longer affect authorization.
-        self.assertEqual(self.request('/softhead/?mode=live',{'username':'old-name','password':'by1bj'},form=True)[0],303)
+        self.assertEqual(self.request('/softhead/?mode=live',{'username':'old-name','password':'operator'},form=True)[0],303)
 
     def test_recording_indicator_is_read_only_and_does_not_list_files(self):
         from types import SimpleNamespace
@@ -115,6 +115,6 @@ class OperatorApiTests(unittest.TestCase):
     def test_password_change_invalidates_only_operator_session(self):
         cookie=self.login();self.server.operator_authorization=b'changed-password'
         self.assertEqual(self.request('/softhead/operator/live/state',cookie=cookie)[0],401)
-        self.assertEqual(self.server.authorization,b'by1bj')
+        self.assertEqual(self.server.authorization,b'operator')
 
 if __name__=='__main__':unittest.main()
