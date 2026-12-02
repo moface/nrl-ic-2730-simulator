@@ -5,6 +5,15 @@ from softhead.server import LiveSession, POWER_OFF_REQUIRED
 
 
 class HostOfflineTests(unittest.TestCase):
+    def test_offline_status_overrides_cached_on_without_mutating_head(self):
+        self.head.snapshot.update(power='on', host_fresh=False, readback_stale=True)
+        with patch.object(self.session, 'host_online_hint', return_value=False):
+            self.assertEqual(self.session.snapshot['power'], 'unknown')
+        self.assertEqual(self.head.snapshot['power'], 'on')
+        for online in (True, None):
+            with patch.object(self.session, 'host_online_hint', return_value=online):
+                self.assertEqual(self.session.snapshot['power'], 'on')
+
     def setUp(self):
         self.session = LiveSession(('localhost', 60050), False, Mock(callsign='N0CALL'),
                                    0, 60, 300)

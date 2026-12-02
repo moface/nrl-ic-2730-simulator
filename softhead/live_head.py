@@ -448,7 +448,7 @@ class Ptt:
 def empty_snapshot(allow_tx=False):
     return {
         'online': False, 'lcd': ['??????????'] * 2, 'tx': False, 'power': 'unknown',
-        'busy': False, 'host_fresh': False, 'power_query': 'waiting-network', 'tx_confirmed': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
+        'busy': False, 'host_fresh': False, 'readback_stale': False, 'power_query': 'waiting-network', 'tx_confirmed': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
         'meter': [None, None], 'meter_bytes': [None, None], 'flags': [[], []], 'volume_targets': {}, 'sql_targets': {},
         'dial_ready': False, 'locked': None, 'wake_phase': None, 'wake_result': None,
         'power_readback_revision': 0, 'power_off_requested': False,
@@ -611,16 +611,22 @@ class LiveHead:
             power = 'unknown'
             if not endpoint.online:
                 was_on = False
-            elif now - last_host < 30 and lcd == [' ' * 10] * 2:
+            elif last_display and lcd == [' ' * 10] * 2:
                 power = 'off'
                 was_on = False
-            elif last_display and (now - last_host < 30 or ptt.owner and ptt.confirmed) and (was_on or any(frequency_candidate(text) for text in lcd) or
+            elif last_display and (was_on or any(frequency_candidate(text) for text in lcd) or
                     all('?' not in text for text in lcd) and any(text.strip() for text in lcd)):
                 power = 'on'
                 was_on = True
             power_query.observe(power, last_display)
             if power_query.phase != 'confirmed':
                 power = 'unknown'
+            # The radio may emit only changes even while idle polls are delivered.
+            # Keep the last confirmed display; silence is neither off nor a new
+            # confirmation. Heartbeat loss still resets the connection query, and
+            # host_fresh remains independent for PTT and safe power operations.
+            readback_stale = bool(endpoint.online and power_query.phase == 'confirmed' and
+                                  now - last_host >= 30)
             host_fresh = now - last_host < HOST_FRESH_TIMEOUT
             if pending_power and not scheduled:
                 target, deadline = pending_power
@@ -654,8 +660,10 @@ class LiveHead:
             meter = [METER_LEVELS.get(cells[offset]) if host_fresh and power != 'off' else None
                      for offset in (0x0d, 0x1b)]
             flags = [band_flags(cells[offset], cells[offset + 1])
-                     if endpoint.online and power != 'off' and now - last_host < 30 else []
+                     if endpoint.online and power == 'on' else []
                      for offset in (0x0e, 0x1c)]
+            if readback_stale:
+                flags = [[label for label in labels if label not in ('TX', 'BUSY')] for labels in flags]
             if endpoint.online and power != 'off':
                 for side, labels in enumerate(flags):
                     if now - tx_seen[side] < .35 and 'TX' not in labels:
@@ -674,7 +682,7 @@ class LiveHead:
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,
                              'dial_sync_phase': self.dial_sync.phase if self.dial_sync and power == 'on' else None, 'dial_sync_result': self.dial_sync_result,
                              'busy': bool(scheduled or pending_power or self.wake or self.dial_sync), 'tx': bool(ptt.owner),
-                             'host_fresh': host_fresh, 'power_query': power_query.phase, 'tx_confirmed': bool(ptt.owner and ptt.confirmed), 'tx_enabled': self.allow_tx,
+                             'host_fresh': host_fresh, 'readback_stale': readback_stale, 'power_query': power_query.phase, 'tx_confirmed': bool(ptt.owner and ptt.confirmed), 'tx_enabled': self.allow_tx,
                              'power_readback_revision': self.power_readback_revision,
                              'power_off_requested': self.last_power_off is not None and now - self.last_power_off < 30 and self.power_readback_revision <= self.last_power_off_revision and power != 'off',
                              'tx_releasing': bool(ptt.releases), 'tx_session': ptt.session_id,

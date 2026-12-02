@@ -133,9 +133,14 @@ class LiveSession:
     def snapshot(self):
         head = self.active
         state = head.snapshot if head else empty_snapshot()
+        host_online = self.host_online_hint() if head and not state['host_fresh'] else None
+        if host_online is False and state['power'] != 'off':
+            # A quiet display is cached; an authoritative offline result is not.
+            state = {**state, 'power': 'unknown', 'flags': [[], []],
+                     'meter': [None, None], 'meter_bytes': [None, None]}
         return {
             **state,
-            'host_nrl_online': self.host_online_hint() if head and not state['host_fresh'] else None,
+            'host_nrl_online': host_online,
             'network_enabled': head is not None,
             'station': f'{self.identity.callsign}-{self.identity.ssid}',
             'offline_idle_seconds': self.idle_seconds,
