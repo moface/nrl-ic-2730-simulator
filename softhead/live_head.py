@@ -101,7 +101,9 @@ def band_flags(primary, secondary):
 
 
 class ConnectionPowerQuery:
-    """Bounded status polling; the F0 handshake is reserved for explicit power-on."""
+    """F0 refreshes LCD and resets encoders; never send F1 or initialization."""
+    REFRESH_SECONDS = 15
+    RETRY_SECONDS = 8
     def __init__(self):
         self.reset()
 
@@ -110,24 +112,95 @@ class ConnectionPowerQuery:
         self.next_poll = 0
         self.attempts = 0
         self.phase = 'waiting-network'
+        self.confirmed_power = None
+        self.confirmed_at = 0
+        self.retry_at = 0
+        self.last_probe_at = None
+        self.handshake_at = None
+        self.dial_pending = False
+        self.dial_baseline_ready = False
+
+    def probe_sent(self, now):
+        self.last_probe_at = now
+        self.handshake_at = None
+        self.dial_pending = True
+        self.dial_baseline_ready = False
+
+    def handshake(self, payload, now):
+        if payload != WakeHandshake.ANSWER:
+            return False
+        if not self.dial_pending and self.confirmed_power == 'on':
+            # Another head may have initiated F0. Its body-side F1 invalidates
+            # our previous count too; wait for the subsequent full LCD.
+            self.sent(now)
+        if self.dial_pending and now >= self.last_probe_at:
+            self.handshake_at = now
+            return True
+        return False
+
+    def take_dial_baseline(self):
+        ready = self.dial_baseline_ready
+        self.dial_baseline_ready = False
+        return ready
+
+    def sent(self, now):
+        self.started = now
+        self.phase = 'querying'
+        self.attempts = 1
+        self.next_poll = now + 1
+        self.retry_at = 0
+        self.probe_sent(now)
 
     def tick(self, now, send):
         if self.phase == 'confirmed':
-            return
+            if self.dial_pending and self.confirmed_power == 'on':
+                # A display alone confirms power, but only F1 followed by a fresh
+                # complete display proves the F0 counter-reset handshake.
+                if now - self.started >= 3.4:
+                    self.dial_pending = False
+                    return False
+                if self.attempts < 3 and now >= self.next_poll:
+                    send(6, WakeHandshake.PROBE)
+                    self.probe_sent(now)
+                    self.attempts += 1
+                    self.next_poll = now + 1
+                    return True
+                return False
+            if now - self.confirmed_at < self.REFRESH_SECONDS:
+                return False
+            self.started = None
+        if self.phase == 'timeout':
+            if now < self.retry_at:
+                return False
+            self.started = None
         if self.started is None:
             self.started = now
             self.phase = 'querying'
+            self.attempts = 0
+            self.next_poll = now
         if now - self.started >= 3.4:
             self.phase = 'timeout'
-            return
-        if self.attempts < 4 and now >= self.next_poll:
-            send(6, WakeHandshake.POLL)
+            self.retry_at = now + self.RETRY_SECONDS
+            return False
+        if self.attempts < 3 and now >= self.next_poll:
+            send(6, WakeHandshake.PROBE)
+            self.probe_sent(now)
             self.attempts += 1
-            self.next_poll = now + .8
+            self.next_poll = now + 1
+            return True
+        return False
 
     def observe(self, power, last_display):
         if self.started is not None and last_display >= self.started and power in ('on', 'off'):
             self.phase = 'confirmed'
+            self.confirmed_power = power
+            self.confirmed_at = last_display
+            if power == 'off':
+                self.dial_pending = False
+            elif (self.dial_pending and self.handshake_at is not None and
+                  last_display >= self.handshake_at):
+                self.dial_baseline_ready = True
+                self.dial_pending = False
 
 
 class WakeHandshake:
@@ -448,7 +521,7 @@ class Ptt:
 def empty_snapshot(allow_tx=False):
     return {
         'online': False, 'lcd': ['??????????'] * 2, 'tx': False, 'power': 'unknown',
-        'busy': False, 'host_fresh': False, 'readback_stale': False, 'power_query': 'waiting-network', 'tx_confirmed': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
+        'busy': False, 'host_fresh': False, 'readback_stale': False, 'power_query': 'waiting-network', 'power_confirmed': False, 'power_query_attempts': 0, 'power_query_retry_in': None, 'tx_confirmed': False, 'tx_enabled': allow_tx, 'tx_releasing': False, 'tx_session': None,
         'meter': [None, None], 'meter_bytes': [None, None], 'flags': [[], []], 'volume_targets': {}, 'sql_targets': {},
         'dial_ready': False, 'locked': None, 'wake_phase': None, 'wake_result': None,
         'power_readback_revision': 0, 'power_off_requested': False,
@@ -541,6 +614,8 @@ class LiveHead:
 
     def loop(self, endpoint, ptt):
         next_beat = next_display_poll = next_tx_poll = last_display = last_host = 0
+        last_complete_display = 0
+        was_online = False
         pending_power = None
         power_query = ConnectionPowerQuery()
         cells = [None] * 32
@@ -561,14 +636,20 @@ class LiveHead:
                 if not endpoint.online:
                     power_query.reset()
                     self.dial_counts = None
-                elif power_query.phase != 'confirmed' and not scheduled and self.wake is None and self.dial_sync is None and not ptt.owner and not ptt.releases:
-                    power_query.tick(now, endpoint.send)
-                elif (was_on and now >= next_display_poll and now - last_host >= DISPLAY_POLL_INTERVAL
-                      and not scheduled and not pending_power and self.wake is None
+                    if was_online:
+                        cells = [None] * 32
+                        last_complete_display = last_display = last_host = 0
+                        was_on = False
+                elif (not scheduled and not pending_power and self.wake is None and self.dial_sync is None
                       and not ptt.owner and not ptt.releases):
-                    # An idle display may send no updates until the next panel action.
-                    next_display_poll = now + DISPLAY_POLL_INTERVAL
-                    endpoint.send(6, WakeHandshake.POLL)
+                    if power_query.tick(now, endpoint.send):
+                        self._last_status_sync = now
+                        self.dial_counts = None
+                    elif (power_query.phase == 'confirmed' and was_on and now >= next_display_poll
+                          and now - last_host >= DISPLAY_POLL_INTERVAL):
+                        next_display_poll = now + DISPLAY_POLL_INTERVAL
+                        endpoint.send(6, WakeHandshake.POLL)
+                was_online = endpoint.online
                 # Until this press receives an actual TX patch, query readback
                 # before the confirmation deadline, retaining NRL transmit status.
                 if ptt.owner and not ptt.confirmed and endpoint.online and now - last_host >= 1 and now >= next_tx_poll:
@@ -585,11 +666,14 @@ class LiveHead:
                 if packet:
                     last_host = now
                 if packet and packet.kind == 6:
+                    if power_query.handshake(packet.payload, now):
+                        self.dial_counts = None
                     frame = decode_patch(packet.payload.hex(), 32)
                     if frame and frame['kind'] == 'patch':
                         apply_patch(cells, frame)
                         if frame['offset'] <= 3 and frame['offset'] + len(frame['data']) >= 27:
                             self.power_readback_revision += 1
+                            last_complete_display = now
                         for side, offset in enumerate((0x0e, 0x1c)):
                             if frame['offset'] <= offset < frame['offset'] + len(frame['data']) and cells[offset] & 0x40:
                                 tx_seen[side] = now
@@ -618,15 +702,16 @@ class LiveHead:
                     all('?' not in text for text in lcd) and any(text.strip() for text in lcd)):
                 power = 'on'
                 was_on = True
-            power_query.observe(power, last_display)
-            if power_query.phase != 'confirmed':
-                power = 'unknown'
+            power_query.observe(power, last_complete_display)
+            if power_query.take_dial_baseline():
+                self.dial_counts = [0, 0]
+            power = power_query.confirmed_power if endpoint.online and power_query.confirmed_power else 'unknown'
             # The radio may emit only changes even while idle polls are delivered.
             # Keep the last confirmed display; silence is neither off nor a new
             # confirmation. Heartbeat loss still resets the connection query, and
             # host_fresh remains independent for PTT and safe power operations.
-            readback_stale = bool(endpoint.online and power_query.phase == 'confirmed' and
-                                  now - last_host >= 30)
+            readback_stale = bool(endpoint.online and power_query.confirmed_power and
+                                  (power_query.phase == 'timeout' or now - last_display >= 30))
             host_fresh = now - last_host < HOST_FRESH_TIMEOUT
             if pending_power and not scheduled:
                 target, deadline = pending_power
@@ -663,7 +748,8 @@ class LiveHead:
                      if endpoint.online and power == 'on' else []
                      for offset in (0x0e, 0x1c)]
             if readback_stale:
-                flags = [[label for label in labels if label not in ('TX', 'BUSY')] for labels in flags]
+                flags = [[label for label in labels if label != 'BUSY' and
+                          (label != 'TX' or ptt.owner and ptt.confirmed)] for labels in flags]
             if endpoint.online and power != 'off':
                 for side, labels in enumerate(flags):
                     if now - tx_seen[side] < .35 and 'TX' not in labels:
@@ -680,9 +766,12 @@ class LiveHead:
                              'meter': meter, 'meter_bytes': meter_bytes, 'flags': flags, 'locked': locked, 'dial_ready': self.dial_counts is not None, 'volume_targets': self.volume_targets.copy(),
                              'sql_targets': self.sql_targets.copy(),
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,
-                             'dial_sync_phase': self.dial_sync.phase if self.dial_sync and power == 'on' else None, 'dial_sync_result': self.dial_sync_result,
+                             'dial_sync_phase': (self.dial_sync.phase if self.dial_sync and power == 'on' else
+                                 '等待调谐计数确认' if power == 'on' and power_query.dial_pending else None), 'dial_sync_result': self.dial_sync_result,
                              'busy': bool(scheduled or pending_power or self.wake or self.dial_sync), 'tx': bool(ptt.owner),
                              'host_fresh': host_fresh, 'readback_stale': readback_stale, 'power_query': power_query.phase, 'tx_confirmed': bool(ptt.owner and ptt.confirmed), 'tx_enabled': self.allow_tx,
+                             'power_confirmed': power_query.phase == 'confirmed', 'power_query_attempts': power_query.attempts,
+                             'power_query_retry_in': max(0, round(power_query.retry_at - now, 1)) if power_query.phase == 'timeout' else None,
                              'power_readback_revision': self.power_readback_revision,
                              'power_off_requested': self.last_power_off is not None and now - self.last_power_off < 30 and self.power_readback_revision <= self.last_power_off_revision and power != 'off',
                              'tx_releasing': bool(ptt.releases), 'tx_session': ptt.session_id,
@@ -705,7 +794,10 @@ class LiveHead:
                     self.dial_counts = None
                     self.dial_sync_result = None
                 else:
-                    self.act(action, value, now, endpoint, ptt, scheduled, power, host_fresh)
+                    status_sent = self.act(action, value, now, endpoint, ptt, scheduled, power, host_fresh)
+                    if status_sent and action in ('display-poll', 'ptt-sync'):
+                        power_query.sent(monotonic())
+                        self.dial_counts = None
                 if action in ('power', 'power-off-safe') and value in ('off', 'recover-off') and scheduled:
                     pending_power = ('off', now + 10)
                 reply.put_nowait(None)
@@ -722,11 +814,14 @@ class LiveHead:
             token, frames = value
             ptt.feed(token, frames, now)
             return
-        if action == 'display-poll' and value == 'power':
-            if scheduled or ptt.owner or ptt.releases or self.wake is not None:
+        if action == 'display-poll' and value in ('power', 'on-sync', 'status'):
+            if scheduled or ptt.owner or ptt.releases or self.wake is not None or self.dial_sync is not None:
                 raise ValueError('机身正在操作，请稍后确认电源状态')
-            endpoint.send(6, WakeHandshake.POLL)
-            return
+            if value != 'power' and now - getattr(self, '_last_status_sync', -100) < 1:
+                return False  # Coalesce simultaneous page refreshes.
+            endpoint.send(6, WakeHandshake.PROBE)
+            self._last_status_sync = now
+            return True
         if action == 'power-off-safe' and value == 'off':
             if power == 'off':
                 return
@@ -738,7 +833,10 @@ class LiveHead:
             if not self.allow_tx or power != 'on' or scheduled or ptt.owner:
                 raise ValueError('机身暂时无法查询状态，请稍后重新按住 PTT')
             if not host_fresh:
-                endpoint.send(6, WakeHandshake.POLL)
+                if now - getattr(self, '_last_status_sync', -100) >= 1:
+                    endpoint.send(6, WakeHandshake.PROBE)
+                    self._last_status_sync = now
+                    return True
             return
         if scheduled or ptt.owner or (ptt.releases and action != 'tx-start'):
             raise ValueError('机头正在处理上一条操作')
@@ -754,6 +852,8 @@ class LiveHead:
             scheduled.append((now + duration, bytes((0xfe, offset, 0, 0xfd))))
         elif action == 'dial' and value in DIAL_STEPS and power == 'on':
             if self.dial_counts is None:
+                if getattr(self, 'snapshot', {}).get('dial_sync_phase'):
+                    raise ValueError('正在同步调谐计数，请稍候再转动旋钮')
                 raise ValueError('调谐旋钮未同步，请在面板点击「一键关机再开」恢复')
             side, direction = DIAL_STEPS[value]
             count = (self.dial_counts[side] + direction) & 0xff

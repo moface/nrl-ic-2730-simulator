@@ -4,6 +4,8 @@ import { parseDisplayText, displayMeterLevel } from './head-protocol.mjs';
 export function machineStatus(state) {
   if (!state?.network_enabled) return { code: 'offline', text: '未联网' };
   if (!state.online) return { code: 'waiting', text: '连接中' };
+  if (state.host_nrl_online === false) return { code: 'waiting', text: '机身盒子离线' };
+  if (state.power_confirmed === false && state.power_query === 'timeout') return { code: 'waiting', text: '状态未确认 · 自动重试中' };
   if (state.power === 'off') return { code: 'off', text: '联网未开机' };
   if (state.power === 'on') return { code: 'on', text: '开机' };
   return { code: 'waiting', text: '联网 · 状态待确认' };

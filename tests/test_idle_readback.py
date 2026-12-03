@@ -35,7 +35,7 @@ class IdleReadbackTests(unittest.TestCase):
             def heartbeat(self, status): pass
 
             def send(self, kind, payload, *args):
-                if payload == WakeHandshake.POLL: polls.append(self.now)
+                if payload == WakeHandshake.PROBE: polls.append(self.now)
 
             def receive(self):
                 samples.append((self.now, dict(head.snapshot)))
@@ -60,11 +60,11 @@ class IdleReadbackTests(unittest.TestCase):
         self.assertTrue(quiet)
         self.assertTrue(all(s['online'] and s['power'] == 'on' for s in quiet))
         self.assertTrue(all(s['readback_stale'] and not s['host_fresh'] for s in quiet))
-        self.assertTrue(all(s['dial_ready'] for s in quiet))
+        self.assertTrue(all(not s['dial_ready'] for s in quiet))  # No F1: never invent the reset baseline.
         self.assertTrue(all('MAIN' in s['flags'][0] for s in quiet))
         self.assertTrue(all(not any(x in side for x in ('TX', 'BUSY')) for s in quiet for side in s['flags']))
-        self.assertGreater(len(polls), 40)
-        self.assertLessEqual(max(b-a for a, b in zip(polls, polls[1:])), 2.25)
+        self.assertGreater(len(polls), 3)
+        self.assertLess(len(polls), 30)
         # Retaining the screen must never turn cached state into fresh PTT proof.
         with self.assertRaisesRegex(ValueError, '机身状态未同步'):
             head.act('tx-start', 'idle-test', 111., SimpleNamespace(online=True), Ptt(lambda *args: None), [], 'on', False)
@@ -81,7 +81,7 @@ class IdleReadbackTests(unittest.TestCase):
     def test_reconnect_requires_new_readback_instead_of_reusing_old_display(self):
         _, samples, _ = self.simulate(disconnect_at=60)
         self.assertTrue(all(s['power'] == 'unknown' and not s['dial_ready'] for t, s in samples if t > 61))
-        self.assertTrue(all(s['power_query'] == 'timeout' for t, s in samples if t > 75))
+        self.assertTrue(all(s['power_query'] in ('timeout', 'querying') for t, s in samples if t > 75))
 
 
 if __name__ == '__main__':

@@ -177,5 +177,9 @@ class PassiveDialCountTests(unittest.TestCase):
         self.assertIsNone(reply.get_nowait())
         self.assertEqual(head.volume_targets['volume-left'], 17)
         head, sent, reply = self.run_passive(operation=('dial', 'left-up'))
-        self.assertIn('一键关机再开', reply.get_nowait())
+        self.assertIn('正在同步调谐计数', reply.get_nowait())
+        with self.assertRaisesRegex(ValueError, '一键关机再开'):
+            from types import SimpleNamespace
+            from softhead.live_head import Ptt
+            head.act('dial', 'left-up', 15, SimpleNamespace(online=True), Ptt(lambda *args: None), [], 'on', True)
         self.assertTrue(all(frame[1] not in (16, 17) for frame in sent))

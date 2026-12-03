@@ -134,6 +134,8 @@ class LiveSession:
         head = self.active
         state = head.snapshot if head else empty_snapshot()
         host_online = self.host_online_hint() if head and not state['host_fresh'] else None
+        if host_online is False:
+            state = {**state, 'power_confirmed': False}
         if host_online is False and state['power'] != 'off':
             # A quiet display is cached; an authoritative offline result is not.
             state = {**state, 'power': 'unknown', 'flags': [[], []],
@@ -601,6 +603,9 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                     value = (value, [bytes.fromhex(data[i:i+200]) for i in range(0, len(data), 200)])
             elif action == 'ptt-sync':
                 if value != 'display':
+                    raise ValueError
+            elif action == 'display-poll':
+                if value not in ('on-sync', 'status'):
                     raise ValueError
             elif action == 'power-on-levels':
                 validate_startup_levels(value)

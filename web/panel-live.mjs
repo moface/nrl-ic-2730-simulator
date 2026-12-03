@@ -109,6 +109,7 @@ export function mountRealPanel() {
   syncButton.textContent = '一键关机再开';
   syncButton.hidden = true;
   notice.after(syncButton);
+  let refreshSyncPending = true;
   let message = '';
   let operationError = '';
   let restartFailure = null;
@@ -126,17 +127,25 @@ export function mountRealPanel() {
   };
 
   function renderNotice() {
+    if (hasPolled && state && message === '正在读取软机头状态…') message = '';
+    if (state?.power_confirmed) {
+      if (message.startsWith('已联网')) message = '';
+      if (operationError.startsWith('已联网，但未确认机身电源状态')) operationError = '';
+    }
     let issue = '';
     if (state?.page_control?.owned === false) issue = state.page_control.message;
     else if (loginExpired) issue = '登录已过期，请刷新页面重新登录。';
     else if (hasPolled && !state) issue = '网页与桥接连接中断。请检查网络，连接恢复后再操作。';
     else if (state?.live_available === false) issue = '尚未配置 NRL 实机连接。请检查服务端的 NRL 配置。';
     else if (!networkPending && state?.network_enabled) {
-      if (!state.online) issue = '软机头未连上 NRL。请检查 NRL 服务器和网络。';
-      else if (state.host_nrl_online === false && state.power !== 'off') {
-        issue = 'NRL 显示机身盒子已离线。请检查机身供电和网络，或点击脱网。';
+      if (!state.online) issue = 'NRL 连接暂时中断，正在重连；恢复后将自动同步机身状态。';
+      else if (state.host_nrl_online === false) {
+        issue = 'NRL 确认机身盒子已离线，正在等待恢复；不能据此判断机身电源。';
+      } else if (state.power_query === 'timeout') {
+        issue = state.power === 'unknown' ? 'NRL 已连接，但尚未收到有效机身显示；正在自动重试，请检查机身盒子及网络。' :
+          '尚未确认机身的新显示，正在自动重试；当前保留上次显示。';
       } else if (state.power === 'unknown' && !state.wake_phase) {
-        issue = state.power_query === 'timeout' ? '已联网，但未确认机身电源状态。请检查机身盒子是否在线，稍后重新联网查询。' : '已联网，正在查询机身电源状态…';
+        issue = 'NRL 已连接，正在同步机身显示状态…';
       } else if (state.wake_result === 'no-handshake' || state.wake_result === 'no-display') {
         issue = '机身开机回显不完整。请确认机身盒子在线，再长按电源重试。';
       } else if (state.power === 'on' && (state.locked || !state.dial_ready)) {
@@ -150,11 +159,11 @@ export function mountRealPanel() {
     }
     if (state && restartFailure && (state.dial_ready || !state.network_enabled || state.station !== restartFailure.station)) restartFailure = null;
     const warning = (state && restartFailure && restartFailure.station === state.station ? restartFailure.message : '') || issue || operationError || pttBlocked;
-    const text = restarting ? message : state?.dial_sync_phase ? '正在处理同步任务…' : warning || message;
+    const text = restarting ? message : state?.dial_sync_phase ? '正在同步机身显示与调谐计数…' : warning || message;
     if (notice.textContent !== text) notice.textContent = text;
     notice.classList.toggle('notice-warning', !!warning || restarting);
     syncButton.hidden = !!state?.dial_sync_phase || !(state?.network_enabled && state?.online && state.power === 'on' && !state.dial_ready) && !restarting;
-    syncButton.disabled = state?.page_control?.owned === false || restarting || networkPending || !!state?.busy || !!state?.tx || !!state?.tx_releasing;
+    syncButton.disabled = state?.page_control?.owned === false || restarting || networkPending || !!state?.busy || !!state?.tx || !!state?.tx_releasing || state?.power_confirmed === false;
     syncButton.textContent = restarting ? '重启中…' : '一键关机再开';
   }
   const controls = $('.controls-bar');
@@ -486,6 +495,7 @@ export function mountRealPanel() {
       if (!response.ok) throw new Error('连接失败');
       const previous = state;
       state = await response.json();
+      if (!previous?.online || previous.station !== state.station) refreshSyncPending = true;
       setControlContext(state.control_context);
       if (state.live_available === false) {
         closed = true;
@@ -506,6 +516,7 @@ export function mountRealPanel() {
 
     } catch {
       state = null;
+      refreshSyncPending = true;
       fastPollUntil = 0;
       previousFrequencies = [];
       receiveMeters = null;
@@ -514,6 +525,11 @@ export function mountRealPanel() {
     hasPolled = true;
     transmit.setState(networkPending || state?.page_control?.owned === false ? null : state);
     render();
+    if (refreshSyncPending && state?.network_enabled && state.online && !networkPending &&
+        !state.busy && !state.tx && !state.tx_releasing) {
+      refreshSyncPending = false;
+      command('display-poll', 'status', undefined, debug + 'live/action').catch(() => { refreshSyncPending = true; });
+    }
     const now = performance.now();
     const fast = !document.hidden && state?.online && state.power === 'on' &&
       (now < Math.max(fastPollUntil, pttPollUntil) || state.tx || state.tx_releasing || !!receiveMeters?.until);

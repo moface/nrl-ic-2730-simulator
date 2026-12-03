@@ -136,9 +136,9 @@ class ConnectionPowerQueryTests(unittest.TestCase):
     def test_read_only_bounded_retries_and_late_confirmation(self):
         query = ConnectionPowerQuery()
         sent = []
-        for now in (10, 10.3, 10.81, 11.62, 12.43, 13.5, 15):
+        for now in (10, 10.3, 11.01, 12.02, 12.43, 13.5, 15):
             query.tick(now, lambda *packet: sent.append(packet))
-        self.assertEqual(sent, [(6, WakeHandshake.POLL)] * 4)
+        self.assertEqual(sent, [(6, WakeHandshake.PROBE)] * 3)
         self.assertEqual(query.phase, 'timeout')
         query.observe('on', 9)
         self.assertEqual(query.phase, 'timeout')
@@ -147,7 +147,7 @@ class ConnectionPowerQueryTests(unittest.TestCase):
         query.observe('off', 15)
         self.assertEqual(query.phase, 'confirmed')
         query.tick(16, lambda *packet: sent.append(packet))
-        self.assertEqual(len(sent), 4)
+        self.assertEqual(len(sent), 3)
         query.reset()
         self.assertEqual(query.phase, 'waiting-network')
         self.assertIsNone(query.started)
@@ -278,7 +278,7 @@ class LiveUdpTests(unittest.TestCase):
                 radio.sendto(Identity('N0CALL', 3).packet(3), address)
                 host = Identity('N0CALL', 0)
                 radio.sendto(host.packet(6, bytes.fromhex('fe000000002020202020202020202000000000202020202020202020200000000000fd')), address)
-                self.assertEqual(decode_packet(radio.recv(2048)).payload, WakeHandshake.POLL)
+                self.assertEqual(decode_packet(radio.recv(2048)).payload, WakeHandshake.PROBE)
                 deadline = monotonic() + 1
                 while live.snapshot['power'] != 'off' and monotonic() < deadline:
                     sleep(.005)
@@ -346,7 +346,7 @@ class LiveUdpTests(unittest.TestCase):
                 for listener in listeners:
                     self.assertEqual(listener.get(timeout=1), bytes([0x55]) * 100)
                 sync = decode_packet(radio.recv(2048))
-                self.assertEqual((sync.kind, sync.payload), (6, WakeHandshake.POLL))
+                self.assertEqual((sync.kind, sync.payload), (6, WakeHandshake.PROBE))
                 self.assertEqual(live.snapshot['meter'], [6, 0])
                 self.assertEqual(live.snapshot['flags'], [['MAIN', 'DUP−', 'T', 'BUSY', 'MR'], ['MR']])
                 radio.sendto(host.packet(6, bytes.fromhex('fe1c86a0fd')), address)
@@ -464,7 +464,7 @@ class LiveUdpTests(unittest.TestCase):
                         except timeout:
                             break
                         if initial.kind == 6:
-                            self.assertEqual((initial.payload, initial.status), (WakeHandshake.POLL, 0))
+                            self.assertEqual((initial.payload, initial.status), (WakeHandshake.PROBE, 0))
                     self.assertIsNone(live.request('tx-start', 'mobile'))
                     if mode == 'one-tx-feedback':
                         radio.sendto(host.packet(6, bytes.fromhex('fe0ec0fd')), address)
@@ -519,7 +519,7 @@ class LiveUdpTests(unittest.TestCase):
                     _, address = radio.recvfrom(2048)
                     radio.sendto(panel.packet(3), address)
                     packet = decode_packet(radio.recv(2048))
-                    self.assertEqual((packet.kind, packet.payload), (6, WakeHandshake.POLL))
+                    self.assertEqual((packet.kind, packet.payload), (6, WakeHandshake.PROBE))
                     if mode != 'no-answer':
                         cells = bytearray(32)
                         cells[3:13] = b' ' * 10 if mode == 'off' else b'MENU      ' if mode == 'menu' else b'43831OO   '
@@ -537,11 +537,11 @@ class LiveUdpTests(unittest.TestCase):
                             radio.sendto(panel.packet(3), address)
                         elif packet.kind == 6:
                             sent.append(packet.payload)
-                    self.assertTrue(all(data == WakeHandshake.POLL for data in sent))
+                    self.assertTrue(all(data == WakeHandshake.PROBE for data in sent))
                     self.assertFalse(live.snapshot['dial_ready'])
                     self.assertEqual(live.snapshot['power'], 'unknown' if mode == 'no-answer' else 'off' if mode == 'off' else 'on')
                     self.assertEqual(live.snapshot['power_query'], 'timeout' if mode == 'no-answer' else 'confirmed')
                     if mode == 'no-answer':
-                        self.assertEqual(len(sent), 4)
+                        self.assertEqual(len(sent), 3)
                 finally:
                     live.close()

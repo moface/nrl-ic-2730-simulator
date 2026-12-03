@@ -82,6 +82,8 @@ class OperatorApiTests(unittest.TestCase):
         for path in ['app.js','unknown-api','../debug/live/state']:
             self.assertEqual(self.request('/softhead/operator/'+path,cookie=cookie)[0],403,path)
         self.server.live.request.assert_not_called();self.server.live.set_network.assert_not_called()
+        self.assertEqual(self.request('/softhead/operator/live/action', {'action': 'display-poll', 'value': 'on-sync'}, cookie)[0], 403)
+        self.server.live.request.assert_not_called()
         self.assertEqual(self.request('/softhead/operator/live/action',{'action':'tx-start','value':'a'*32},cookie)[0],200)
         self.server.live.request.assert_called_once_with('tx-start','a'*32)
         self.assertEqual(self.request('/softhead/operator/live/action',{'action':'tx-stop','value':'b'*32},cookie)[0],200)
