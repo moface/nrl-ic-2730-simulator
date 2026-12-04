@@ -1,7 +1,7 @@
 import { mountExtension } from './extensions.mjs';
 import { displayMeterLevel, parseDisplayText } from './head-protocol.mjs';
 import { mountReceiveAudio } from './receive-audio.mjs';
-import { command, controlHeaders, setControlContext, watchPanelActivity } from './live-head.mjs';
+import { command, controlHeaders, setControlContext, watchPanelActivity, readLiveState, liveConnected } from './live-head.mjs';
 import { mountPtt } from './ptt-controls.mjs';
 
 const debug = './debug/';
@@ -127,6 +127,7 @@ export function mountRealPanel() {
   };
 
   function renderNotice() {
+    const backgroundSync = state?.dial_sync_phase === '等待调谐计数确认';
     if (hasPolled && state && message === '正在读取软机头状态…') message = '';
     if (state?.power_confirmed) {
       if (message.startsWith('已联网')) message = '';
@@ -151,7 +152,7 @@ export function mountRealPanel() {
       } else if (state.power === 'on' && (state.locked || !state.dial_ready)) {
         const fixes = [];
         if (state.locked) fixes.push('面板已锁定，请长按 MENU 解锁。');
-        if (!state.dial_ready) fixes.push(state.dial_sync_result && state.dial_sync_result !== 'ok'
+        if (!state.dial_ready && !backgroundSync) fixes.push(state.dial_sync_result && state.dial_sync_result !== 'ok'
           ? '调谐旋钮未同步。点击「一键关机再开」恢复。'
           : '调谐旋钮未同步。点击「一键关机再开」，确认机身重启后再调谐。');
         issue = fixes.join(' ');
@@ -159,7 +160,7 @@ export function mountRealPanel() {
     }
     if (state && restartFailure && (state.dial_ready || !state.network_enabled || state.station !== restartFailure.station)) restartFailure = null;
     const warning = (state && restartFailure && restartFailure.station === state.station ? restartFailure.message : '') || issue || operationError || pttBlocked;
-    const text = restarting ? message : state?.dial_sync_phase ? '正在同步机身显示与调谐计数…' : warning || message;
+    const text = restarting ? message : state?.dial_sync_phase && !backgroundSync ? '正在同步机身显示与调谐计数…' : warning || message;
     if (notice.textContent !== text) notice.textContent = text;
     notice.classList.toggle('notice-warning', !!warning || restarting);
     syncButton.hidden = !!state?.dial_sync_phase || !(state?.network_enabled && state?.online && state.power === 'on' && !state.dial_ready) && !restarting;
@@ -208,6 +209,7 @@ export function mountRealPanel() {
   const transmit = mountPtt({
     buttons: [$('#ptt'), $('#micPtt')], send: (action, value, audio) =>
       command(action, value, audio, debug + 'live/action'),
+    onLocalTransmit: active => receive?.setLocalTransmit(active),
     worklet: debug + 'mic-worklet.js', notify: warn, onLevel: receive?.setTransmitLevel, spaceShortcut: true,
     onStatus: (text, warn) => {
       pttStatus.textContent = text;
@@ -485,16 +487,8 @@ export function mountRealPanel() {
     if (closed) return;
     const started = performance.now();
     try {
-      const response = await fetch(debug + 'live/state', {
-        headers: controlHeaders(), signal: AbortSignal.timeout(1100), cache: 'no-store',
-      });
-      if (response.status === 401) {
-        closed = true;
-        loginExpired = true;
-      }
-      if (!response.ok) throw new Error('连接失败');
       const previous = state;
-      state = await response.json();
+      state = await readLiveState(debug + 'live/state');
       if (!previous?.online || previous.station !== state.station) refreshSyncPending = true;
       setControlContext(state.control_context);
       if (state.live_available === false) {
@@ -514,7 +508,8 @@ export function mountRealPanel() {
       }
       previousFrequencies = frequencies;
 
-    } catch {
+    } catch (error) {
+      if (error.status === 401) { closed = true; loginExpired = true; }
       state = null;
       refreshSyncPending = true;
       fastPollUntil = 0;
@@ -533,7 +528,7 @@ export function mountRealPanel() {
     const now = performance.now();
     const fast = !document.hidden && state?.online && state.power === 'on' &&
       (now < Math.max(fastPollUntil, pttPollUntil) || state.tx || state.tx_releasing || !!receiveMeters?.until);
-    if (!closed) refreshTimer = setTimeout(refresh, fast ? Math.max(12, scanPollMs - (now - started)) : idlePollMs);
+    if (!closed) refreshTimer = setTimeout(refresh, liveConnected(debug + 'live/action') ? 0 : fast ? Math.max(12, scanPollMs - (now - started)) : idlePollMs);
   }
 
   function ready() {

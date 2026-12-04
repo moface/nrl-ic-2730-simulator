@@ -159,17 +159,18 @@ async function mount() {
   mountRealPanel();
   // Connection controls have been inserted into the nav; return recording to the toolbar.
   $('.mobile-display-actions').prepend($('#recordingLink'));
-  $('#mobileAudioStatusSlot').append(controls.querySelector('.panel-audio > [role="status"]'));
+  // Each listening status stays directly below its own toggle.
+  $('#mobileAudioStatusSlot').hidden = true;
   // Mobile keeps the tuned defaults; desktop retains all audio controls.
   controls.querySelector('.audio-gain')?.remove();
   // Show the actual OS lock state, rather than assuming a request was granted.
-  const listenButton = controls.querySelector('.panel-audio > button');
+  const listenButtons = [...controls.querySelectorAll('.listen-controls .listen-toggle')];
   const wakeButton = document.createElement('button');
   wakeButton.id = 'mobileWakeLock';
   wakeButton.type = 'button';
   $('#mobilePowerSlot').append(wakeButton);
   let screenLock = null, lockPending = false, pageLeaving = false, keepAwake = true, lockError = '';
-  const wantsScreen = () => keepAwake && !pageLeaving && !document.hidden && listenButton?.getAttribute('aria-pressed') === 'true';
+  const wantsScreen = () => keepAwake && !pageLeaving && !document.hidden && listenButtons.some(button => button.getAttribute('aria-pressed') === 'true');
   function renderScreenLock() {
     const active = !!screenLock && !screenLock.released;
     wakeButton.textContent = !navigator.wakeLock ? '常亮不可用' : active ? '常亮中' :
@@ -219,7 +220,8 @@ async function mount() {
     await updateScreenLock();
     if (lockError) alert(lockError);
   });
-  new MutationObserver(updateScreenLock).observe(listenButton, { attributes: true, attributeFilter: ['aria-pressed'] });
+  const listenObserver = new MutationObserver(updateScreenLock);
+  for (const button of listenButtons) listenObserver.observe(button, { attributes: true, attributeFilter: ['aria-pressed'] });
   document.addEventListener('visibilitychange', updateScreenLock);
   document.addEventListener('pointerdown', event => {
     if (!event.target.closest('#mobileWakeLock')) updateScreenLock();

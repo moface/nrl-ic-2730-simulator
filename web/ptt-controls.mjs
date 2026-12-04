@@ -9,9 +9,10 @@ export function encodeALaw(sample) {
   return (sign | (segment << 4) | step) ^ 0x55;
 }
 
-export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, onActivity, onStatus, spaceShortcut = false }) {
+export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, onActivity, onStatus, onLocalTransmit, spaceShortcut = false }) {
   let state, gesture, lastStop;
   let statusRevision = 0;
+  let monitorRevision = 0;
   let requestedWhileBlocked = false;
   let requestingMic = false;
   let closed = false;
@@ -89,8 +90,14 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     if (previous.node) previous.node.port.onmessage = null;
     previous.stream?.getTracks().forEach(track => track.stop());
     const restorePlayback = () => previous.releaseAudioSession?.();
-    if (previous.context && previous.context.state !== 'closed') previous.context.close().then(restorePlayback, restorePlayback);
-    else restorePlayback();
+    const revision = monitorRevision;
+    const micStopped = previous.context && previous.context.state !== 'closed'
+      ? previous.context.close().then(restorePlayback, restorePlayback)
+      : Promise.resolve(restorePlayback());
+    const pttStopped = previous.started ? lastStop.done : Promise.resolve();
+    Promise.all([micStopped, pttStopped]).then(() => {
+      if (!gesture && revision === monitorRevision) onLocalTransmit?.(false);
+    });
     updateControls();
   }
 
@@ -138,6 +145,8 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     }
     const current = { token: crypto.randomUUID().replaceAll('-', ''), button, frames: [] };
     gesture = current;
+    monitorRevision++;
+    onLocalTransmit?.(true);
     current.pendingStage = '正在打开麦克风';
     showStatus(current.pendingStage);
     onActivity?.();
@@ -223,7 +232,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     for (let offset = 0; offset < data.length; offset += 100) {
       const frame = data.subarray(offset, offset + 100);
       if (frame.length !== 100) break;
-      current.frames.push(Array.from(frame, sample => encodeALaw(sample).toString(16).padStart(2, '0')).join(''));
+      current.frames.push(Uint8Array.from(frame, encodeALaw));
     }
     // Retain at most 75 ms so a slow connection cannot build a speech backlog.
     if (current.frames.length > 6) current.frames.splice(0, current.frames.length - 6);
@@ -257,7 +266,10 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
       }
       while (gesture === current && current.frames.length) {
         current.pendingStage = '正在上传麦克风音频';
-        await send('tx-audio', current.token, current.frames.splice(0, 6).join(''));
+        const frames = current.frames.splice(0, 6);
+        const payload = new Uint8Array(frames.length * 100);
+        frames.forEach((frame, i) => payload.set(frame, i * 100));
+        await send('tx-audio', current.token, payload);
       }
     } catch (error) {
       fail(current, error);

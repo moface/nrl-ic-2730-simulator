@@ -6,9 +6,10 @@
 
 ## 近期优化
 
-- 联网、刷新或连接恢复后，自动同步机身状态。
-- 连接已开机的机身后，自动同步调谐旋钮，减少关机再开的需要。
-- 优化连接异常及主控端状态提示。
+- 状态与控制使用长连接，麦克风直接上传二进制音频，减少请求开销。
+- 新增发射监听，与接收监听共用播放音量、静音和电平显示。
+- 两路监听默认开启，浏览器限制播放时可点击“启用声音”。
+- 录音同时保存接收与实际发射话音，完善 PTT 断线释放保护。
 
 ## 安装
 
@@ -29,7 +30,9 @@ cd nrl-ic-2730-simulator
 ```sh
 git clone https://github.com/moface/nrl-ic-2730-simulator.git
 cd nrl-ic-2730-simulator
-python3 -m softhead.server
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m softhead.server
 ```
 
 ### macOS
@@ -39,7 +42,9 @@ python3 -m softhead.server
 ```sh
 git clone https://github.com/moface/nrl-ic-2730-simulator.git
 cd nrl-ic-2730-simulator
-python3 -m softhead.server
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m softhead.server
 ```
 
 ### Windows
@@ -49,7 +54,9 @@ python3 -m softhead.server
 ```powershell
 git clone https://github.com/moface/nrl-ic-2730-simulator.git
 cd nrl-ic-2730-simulator
-py -3 -m softhead.server
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m softhead.server
 ```
 
 安装后打开 <http://127.0.0.1:8787/softhead/>，无需连接电台即可体验仿真。
@@ -97,11 +104,13 @@ py -3 -m softhead.server
 
 主控端使用独立密码，只提供主频道显示、监听、音量和 PTT；先在完整版联网、开机。需要设置密码时，在配置中添加 `[operator_auth]`，用 `password_file` 指向密码文件。
 
-录音页可开关录音、筛选、播放、删除或分享文件。录音按日期、小时和频率保存为 MP3。开启后需保持软机头联网，关闭网页不影响录音。分享链接需登录后播放。
+两路监听默认开启，首次打开若提示声音未启用，点击“启用声音”即可。两路共用播放音量与静音，可分别关闭。
+
+录音页可开关录音、筛选、播放、删除或分享文件。接收和发射话音按日期、小时和频率保存为 MP3；发射按按下 PTT 时的 MAIN 频点归档，不受网页静音和播放音量影响。开启后需保持软机头联网，关闭网页不影响录音。分享链接需登录后播放。
 
 ## 更新与数据
 
-Docker 先脱网，再运行 `./deploy/update.sh`。命令行部署先停止程序，运行 `git pull --ff-only` 后重新启动。
+Docker 先脱网，再运行 `./deploy/update.sh`。命令行部署先停止程序，运行 `git pull --ff-only`，再用虚拟环境中的 Python 执行 `-m pip install -r requirements.txt` 后重新启动。
 
 Docker 录音保存在 `recordings` 数据卷，命令行默认保存在 `recordings/`。备份时保留配置和录音，勿执行 `docker compose down -v`。Docker 可在 `.env` 设置 `SOFTHEAD_TZ=Asia/Shanghai`，然后运行 `docker compose up -d`，按北京时间归档。
 

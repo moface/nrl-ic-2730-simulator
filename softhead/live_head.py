@@ -6,7 +6,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from .nrl_endpoint import NrlEndpoint
-from .recording import receive_frequencies
+from .recording import receive_frequencies, transmit_frequencies
 from .lcd import apply_patch, decode_patch, text_cells, frequency_candidate
 
 LEASE = 1.2
@@ -444,8 +444,9 @@ class DialSync:
 
 
 class Ptt:
-    def __init__(self, send, tx_limit=TX_LIMIT):
+    def __init__(self, send, tx_limit=TX_LIMIT, *, on_audio=None):
         self.send = send
+        self.on_audio = on_audio
         self.tx_limit = tx_limit
         self.owner = None
         self.session_id = None
@@ -507,7 +508,10 @@ class Ptt:
                 except OSError:
                     pass
         if self.owner and self.audio and now >= self.next_audio:
-            self.send(1, self.audio.popleft(), 4)
+            frame = self.audio.popleft()
+            self.send(1, frame, 4)
+            if self.on_audio is not None:
+                self.on_audio((self.session_id, frame))
             self.next_audio = max(self.next_audio + .0125, now + .010)
 
     def close(self):
@@ -566,6 +570,8 @@ class LiveHead:
         self.allow_tx = allow_tx
         self.requests = Queue(maxsize=16)
         self.audio = AudioListeners()
+        self.tx_audio = AudioListeners()
+        self.tx_recording_frequencies = ()
         self.stop_event = Event()
         self.volume_targets = {}
         self.sql_targets = {}
@@ -594,10 +600,15 @@ class LiveHead:
         self.worker.join(timeout=2)
         return not self.worker.is_alive()
 
+    def sent_audio(self, item):
+        self.tx_audio.publish(item)
+        if self.recorder and self.recorder.enabled:
+            self.recorder.submit_tx(self.tx_recording_frequencies, item[1])
+
     def run(self):
         with NrlEndpoint(self.address, self.identity, self.host_ssid) as endpoint:
             endpoint.socket.settimeout(.002)
-            ptt = Ptt(endpoint.send, self.tx_limit)
+            ptt = Ptt(endpoint.send, self.tx_limit, on_audio=self.sent_audio)
             try:
                 self.loop(endpoint, ptt)
             finally:
@@ -754,7 +765,7 @@ class LiveHead:
                 for side, labels in enumerate(flags):
                     if now - tx_seen[side] < .35 and 'TX' not in labels:
                         labels.append('TX')
-            if self.recorder and self.recorder.enabled:
+            if self.recorder and self.recorder.enabled and not ptt.owner:
                 frequencies = receive_frequencies(cells) if host_fresh and power == 'on' and not ptt.owner else ()
                 audio = packet.payload if packet and packet.kind == 1 and not ptt.owner else None
                 if audio is not None and all(code in (0x55, 0xd5) for code in audio):
@@ -843,7 +854,9 @@ class LiveHead:
         if action == 'tx-start':
             if not self.allow_tx or power != 'on' or not host_fresh:
                 raise ValueError('实机发射未启用或机身状态未同步')
+            routes = transmit_frequencies(getattr(self, 'snapshot', {}))
             ptt.start(value, now)
+            self.tx_recording_frequencies = routes
             return
         if action in ('key', 'key-hold') and value in KEYS and power == 'on':
             offset, mask = KEYS[value]

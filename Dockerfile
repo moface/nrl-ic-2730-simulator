@@ -3,6 +3,8 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && apt-get -o Acquire::https::Timeout=12 update && apt-get install -y --no-install-recommends libspeexdsp1 libmp3lame0 tzdata \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 COPY softhead/ softhead/
 COPY web/ web/
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

@@ -1,3 +1,4 @@
+import { transportFor } from './live-transport.mjs';
 import { mountReceiveAudio } from './receive-audio.mjs';
 import { mountPtt } from './ptt-controls.mjs';
 import { machineStatus, mainDisplay, recordingStatus } from './operator-display.mjs';
@@ -9,18 +10,23 @@ let state = null, closed = false, polling = null, displayKey = '';
 const notice = $('#operatorNotice');
 function warn(text = '') { notice.textContent = text; notice.hidden = !text; }
 const receive = mountReceiveAudio($('#audioControls'), new URL('audio', api).href, {
-  compact: true, followRadio: true, initialDenoise: !/iPhone|iPad|iPod/i.test(navigator.userAgent),
+  compact: true, followRadio: true, explicitUnlock: true, initialDenoise: !/iPhone|iPad|iPod/i.test(navigator.userAgent),
 });
-async function send(action, value, audio) {
+const transport = transportFor(new URL('live/action', api), () => ({ ...headers }));
+async function httpSend(action, value) {
   const response = await fetch(new URL('live/action', api), {
     method: 'POST', headers: action === 'tx-stop' ? { ...headers, 'X-Softhead-Release': '1' } : headers,
-    body: JSON.stringify({ action, value, audio }), keepalive: action === 'tx-stop', signal: AbortSignal.timeout(700),
+    body: JSON.stringify({ action, value }), keepalive: action === 'tx-stop', signal: AbortSignal.timeout(700),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.error) throw new Error(response.status === 401 ? '登录已过期，请刷新页面重新登录' : result?.error || `请求失败（HTTP ${response.status}）`);
   if (action === 'tx-start') warn();
 }
+async function send(action, value, audio) {
+  return transport.send(action, value, audio, httpSend);
+}
 const transmit = mountPtt({
+  onLocalTransmit: active => receive.setLocalTransmit(active),
   buttons: [$('#operatorPtt')], send, worklet: new URL('mic-worklet.js', api).href,
   notify: warn, onBlocked: warn, onLevel: receive.setTransmitLevel, spaceShortcut: true,
   onStatus(text, warning) {
@@ -57,9 +63,7 @@ function render() {
 }
 async function refresh() {
   try {
-    const response = await fetch(new URL('live/state', api), { headers, signal: AbortSignal.timeout(1500), cache: 'no-store' });
-    if (!response.ok) throw new Error(response.status === 401 ? '登录已过期，请刷新页面重新登录' : '无法读取机身状态');
-    state = await response.json();
+    state = await transport.state();
     if (state.control_context) headers['X-Softhead-Context'] = state.control_context;
     else delete headers['X-Softhead-Context'];
     if (notice.textContent.startsWith('无法读取') || notice.textContent.startsWith('页面连接')) warn();
@@ -75,12 +79,13 @@ async function refresh() {
     warn(error.message);
     if (/登录已过期/.test(error.message)) closed = true;
   }
-  if (!closed) polling = setTimeout(refresh, !document.hidden && state?.online && state.power === 'on' ? 80 : 500);
+  if (!closed) polling = setTimeout(refresh, transport.connected ? 0 : !document.hidden && state?.online && state.power === 'on' ? 80 : 500);
 }
 window.addEventListener('pagehide', () => { closed = true; clearTimeout(polling); }, { once: true });
 for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, event => {
   if (!event.isTrusted || event.repeat) return;
   if (state?.network_enabled) send('activity','web').catch(() => {});
 }, { passive: true });
-document.addEventListener('contextmenu', event => { if (!event.target.closest('input')) event.preventDefault(); });
+document.addEventListener('contextmenu', event => event.preventDefault());
+document.addEventListener('selectstart', event => event.preventDefault());
 render();refresh();

@@ -219,3 +219,12 @@ body[data-panel-mode="live"] .mic-feedback{display:none}
 .sync-radio:disabled{opacity:.55;cursor:wait}
 
 .scan-range-blink{animation:blink 1s step-end infinite}
+
+/* Both independent streams share the same local playback controls. */
+.listen-controls{display:flex;gap:10px;align-items:flex-start;min-width:0}.listen-channel{display:grid;gap:5px;grid-template-rows:auto minmax(14px,auto);min-width:90px;max-width:180px}.listen-controls .listen-toggle{min-height:32px;padding:0 12px;border:1px solid #59604e;border-radius:5px;color:#c3cfb3;background:#293225;font-size:11px;white-space:nowrap}.listen-controls .listen-toggle[aria-pressed=true]{background:#c7d79c;border-color:#c7d79c;color:#26301d}.listen-controls .listen-toggle:hover{filter:brightness(1.08)}.listen-controls .listen-toggle:disabled{opacity:.55}.listen-controls .listen-status{font-size:10px;line-height:1.4;margin:0;color:#99aa95;min-width:0;overflow-wrap:anywhere}
+.panel-audio{grid-template-columns:minmax(190px,1fr) auto auto;align-items:start}.panel-audio>.audio-levels{align-self:center}.panel-audio>.audio-volume{align-self:center}
+.audio-card .panel-audio{grid-template-columns:minmax(0,1fr);gap:14px}.audio-card .listen-controls{display:grid;grid-template-columns:1fr 1fr}.audio-card .listen-channel{min-width:0;max-width:none}.audio-card .audio-levels,.audio-card .audio-volume{grid-column:1/-1}
+@media(max-width:900px){.panel-audio{grid-template-columns:minmax(0,1fr) auto}.panel-audio>.audio-volume{grid-column:1/-1}.panel-audio .listen-channel{min-width:85px}}
+@media(max-width:600px){.panel-audio{grid-template-columns:minmax(0,1fr)}.panel-audio .listen-controls{display:grid;grid-template-columns:1fr 1fr;width:100%}.panel-audio .listen-channel{min-width:0;max-width:none}.panel-audio>.audio-levels{grid-column:1/-1}.listen-controls .listen-toggle{min-height:38px}.audio-card .panel-audio{grid-template-columns:minmax(0,1fr)}}
+
+.audio-unlock{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid #687a54;border-radius:6px;background:#293225;color:#cedbbb;font-size:11px;line-height:1.5}.audio-unlock[hidden]{display:none!important}.audio-unlock button{flex-shrink:0;min-height:32px;padding:6px 12px;border:1px solid #c7d79c;border-radius:5px;background:#c7d79c;color:#26301d;font-size:11px}

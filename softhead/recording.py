@@ -1,4 +1,4 @@
-"""Archive receive audio for each frequency marked busy by the IC-2730."""
+"""Archive receive and actually transmitted audio by conversation frequency."""
 from array import array
 from collections import deque
 from ctypes import CDLL, POINTER, c_int, c_short, c_ubyte, c_void_p
@@ -39,6 +39,22 @@ def receive_frequencies(cells):
     return tuple(sorted(frequencies))
 
 
+def transmit_frequencies(snapshot):
+    """Latch the displayed MAIN channel before TX can replace the other LCD with MUTE."""
+    flags = snapshot.get('flags', [])
+    lcd = snapshot.get('lcd', [])
+    main = [side for side, labels in enumerate(flags) if 'MAIN' in labels]
+    if len(main) != 1 or main[0] >= len(lcd):
+        return ()
+    raw = lcd[main[0]]
+    if not isinstance(raw, str):
+        return ()
+    frequency = frequency_candidate(raw)
+    if len(raw) < 7 or not frequency or raw[6] not in 'O0257 ':
+        return ()
+    return (frequency + {'2': '25', '5': '50', '7': '75'}.get(raw[6], ''),)
+
+
 class Mp3Encoder:
     def __init__(self):
         self.lib = CDLL(find_library('mp3lame') or 'libmp3lame.so.0')
@@ -61,8 +77,10 @@ class Mp3Encoder:
             raise OSError('MP3 编码器参数无效')
         self.output = (c_ubyte * 8192)()
 
-    def encode(self, frame):
-        pcm = array('h', (RECORDING_PCM[b] for b in frame))
+    def encode(self, frame, *, transmit=False):
+        # RX keeps its existing boost; microphone audio is already at send level.
+        table = ALAW if transmit else RECORDING_PCM
+        pcm = array('h', (table[b] for b in frame))
         samples = (c_short * len(pcm)).from_buffer(pcm)
         size = self.lib.lame_encode_buffer(self.state, samples, samples, len(samples),
                                            self.output, len(self.output))
@@ -92,7 +110,10 @@ class Recorder:
         self.thread = None
         self.enabled = False
         self.frequencies = ()
+        self.tx_frequencies = ()
+        self.tx_seen = 0
         self.dropped = 0
+        self.busy_drops = 0
         self.error = None
         self._route = ()
 
@@ -104,6 +125,7 @@ class Recorder:
                 if self.thread:
                     self.thread.join(timeout=3)
                 self.frequencies = ()
+                self.tx_frequencies = ()
                 return
             if self.enabled:
                 return
@@ -116,23 +138,39 @@ class Recorder:
             self.error = None
             self._route = ()
             self.dropped = 0
+            self.busy_drops = 0
+            self.tx_frequencies = ()
+            self.tx_seen = 0
             self.thread = Thread(target=self.run, daemon=True)
             self.enabled = True
             self.thread.start()
 
-    def submit(self, frequencies, frame=None):
-        with self.lock:
+    def submit_tx(self, frequencies, frame):
+        self.submit(frequencies, frame, source='tx')
+
+    def submit(self, frequencies, frame=None, *, source='rx'):
+        # File shutdown/encoder startup must never stall the radio's PTT worker.
+        if not self.enabled:
+            return
+        if not self.lock.acquire(blocking=False):
+            if frame is not None:
+                self.busy_drops += 1
+            return
+        try:
             if not self.enabled:
                 return
-            if frequencies == self._route and frame is None:
-                return
-            self._route = frequencies
+            if source == 'rx':
+                if frequencies == self._route and frame is None:
+                    return
+                self._route = frequencies
             try:
-                self.queue.put_nowait((monotonic(), datetime.now().astimezone(), frequencies, frame))
+                self.queue.put_nowait((monotonic(), datetime.now().astimezone(), frequencies, frame, source))
             except Full:
                 self.error = '录音队列积压，已停止录音'
                 self.enabled = False
                 self.halt.set()
+        finally:
+            self.lock.release()
 
     def delete(self, name):
         with self.file_lock:
@@ -154,8 +192,8 @@ class Recorder:
                     continue
                 if size:
                     files.append((match['hour'], path.name, size))
-        return {'enabled': self.enabled, 'frequencies': self.frequencies,
-                'skipped_frames': self.dropped, 'error': self.error,
+        return {'enabled': self.enabled, 'frequencies': tuple(sorted(set(self.frequencies) | (set(self.tx_frequencies) if monotonic() - self.tx_seen < 1 else set()))),
+                'skipped_frames': self.dropped + self.busy_drops, 'error': self.error,
                 'files': [{'name': name, 'size': size, 'duration': size / (MP3_BITRATE_KBPS * 125)}
                           for _, name, size in sorted(files, reverse=True)]}
 
@@ -194,38 +232,41 @@ class Recorder:
             for frequency in list(writers):
                 close_file(frequency)
 
-        def drain(now):
+        def write_audio(date, routes, frame, now, *, transmit=False):
             nonlocal hour, last_audio
+            next_hour = date.strftime('%Y-%m-%d_%H')
+            if hour != next_hour:
+                close_all()
+                hour = next_hour
+            for frequency in routes:
+                if frequency not in writers:
+                    target = self.directory / f'{self.filename_prefix}{hour}_{frequency}.mp3'
+                    with self.file_lock:
+                        output = target.open('ab')
+                        try:
+                            writers[frequency] = Mp3Encoder(), output
+                        except OSError:
+                            output.close()
+                            raise
+                        self.writing.add(target.name)
+                encoder, output = writers[frequency]
+                output.write(encoder.encode(frame, transmit=transmit))
+                last_audio = now
+
+        def drain(now):
             while pending and now - pending[0][0] >= FREQUENCY_GUARD:
                 stamp, date, routes, frame = pending.popleft()
                 valid = [frequency for frequency in routes if since.get(frequency, float('inf')) <= stamp]
                 if not valid:
                     note_skip(date, 'frequency_changed', routes)
                     continue
-                next_hour = date.strftime('%Y-%m-%d_%H')
-                if hour != next_hour:
-                    close_all()
-                    hour = next_hour
-                for frequency in valid:
-                    if frequency not in writers:
-                        target = self.directory / f'{self.filename_prefix}{hour}_{frequency}.mp3'
-                        with self.file_lock:
-                            output = target.open('ab')
-                            try:
-                                writers[frequency] = Mp3Encoder(), output
-                            except OSError:
-                                output.close()
-                                raise
-                            self.writing.add(target.name)
-                    encoder, output = writers[frequency]
-                    output.write(encoder.encode(frame))
-                    last_audio = now
+                write_audio(date, valid, frame, now)
 
         next_log = monotonic() + 2
         try:
             while not self.halt.is_set() or not self.queue.empty():
                 try:
-                    stamp, date, routes, frame = self.queue.get(timeout=.1)
+                    stamp, date, routes, frame, source = self.queue.get(timeout=.1)
                 except Empty:
                     drain(monotonic())
                     flush_skipped()
@@ -233,6 +274,19 @@ class Recorder:
                         close_all()
                     continue
                 drain(stamp)
+                if source == 'tx':
+                    # The route was captured at PTT press, so there is no RX busy
+                    # stabilisation delay and the first transmitted syllable is retained.
+                    if routes:
+                        self.tx_frequencies = routes
+                        self.tx_seen = monotonic()
+                        write_audio(date, routes, frame, stamp, transmit=True)
+                    else:
+                        note_skip(date, 'no_tx_main_frequency', routes)
+                    if stamp >= next_log:
+                        flush_skipped()
+                        next_log = stamp + 2
+                    continue
                 if routes != self.frequencies:
                     for frequency in since.keys() - set(routes):
                         del since[frequency]
@@ -258,6 +312,7 @@ class Recorder:
         finally:
             self.enabled = False
             self.frequencies = ()
+            self.tx_frequencies = ()
             try:
                 close_all()
             except OSError as error:

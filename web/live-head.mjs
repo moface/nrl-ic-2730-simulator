@@ -1,3 +1,4 @@
+import { transportFor } from './live-transport.mjs';
 import { mountReceiveAudio } from './receive-audio.mjs';
 import { displayMeterLevel, parseDisplayText } from './head-protocol.mjs';
 
@@ -12,7 +13,7 @@ export function setControlContext(context) {
   else delete headers['X-Softhead-Context'];
 }
 
-export async function command(action, value, audio, endpoint = 'live/action') {
+async function httpCommand(action, value, audio, endpoint = 'live/action') {
   const response = await fetch(endpoint, {
     method: 'POST', headers: action === 'tx-stop' ? { ...headers, 'X-Softhead-Release': '1' } : headers, keepalive: action === 'tx-stop',
     body: JSON.stringify({ action, value, audio }),
@@ -25,6 +26,18 @@ export async function command(action, value, audio, endpoint = 'live/action') {
     if (response.status === 409 && result?.confirm_shutdown === true) error.confirmShutdown = true;
     throw error;
   }
+}
+
+export function command(action, value, audio, endpoint = 'live/action') {
+  return transportFor(endpoint, controlHeaders).send(action, value, audio,
+    (kind, data) => httpCommand(kind, data, undefined, endpoint));
+}
+
+export function readLiveState(endpoint = 'live/state') {
+  return transportFor(new URL('action', new URL(endpoint, document.baseURI)), controlHeaders).state();
+}
+export function liveConnected(endpoint = 'live/action') {
+  return transportFor(endpoint, controlHeaders).connected;
 }
 
 export function watchPanelActivity(getState, endpoint = 'live/action') {
@@ -160,6 +173,7 @@ function mount() {
   const result = panel.querySelector('.live-result');
   const powerButton = panel.querySelector('#live-power');
   const transmit = mountPtt({
+    onLocalTransmit: active => receiver.setLocalTransmit(active),
     buttons: [panel.querySelector('#live-ptt')],
     send: command, worklet: 'mic-worklet.js', notify: message => { result.textContent = message; },
   });
@@ -185,15 +199,13 @@ function mount() {
 
   async function refresh() {
     try {
-      const response = await fetch('live/state', { headers, signal: AbortSignal.timeout(1000) });
-      if (response.status === 401) pageEnded = true;
-      if (!response.ok) throw new Error(response.status === 401 ? '登录已过期，请刷新页面重新登录' : '实机连接断开');
-      state = await response.json();
+      state = await readLiveState();
       setControlContext(state.control_context);
       updateDisplay(state.lcd, state.meter, state.flags, state.meter_bytes);
       const power = {on:'开机', off:'关机', unknown:'待同步'}[state.power];
       link.textContent = state.network_enabled === false ? (state.offline_reason === 'host-offline-idle' ? '软机头已自动脱网（机身盒子离线闲置超时）' : state.offline_reason === 'power-off-idle' ? '软机头已自动脱网（关机闲置超时）' : '软机头已脱网，请从实机面板联网') : state.online ? `NRL 在线 · 机身${power}${state.tx ? ' · PTT 请求保持中' : state.tx_releasing ? ' · 正在释放 PTT' : ''}` : 'NRL 离线';
     } catch (error) {
+      if (error.status === 401) pageEnded = true;
       state = null;
       updateDisplay([]);
       link.textContent = pageEnded ? error.message : '实机连接断开';
@@ -230,7 +242,7 @@ function mount() {
       if (target != null) input.value = target;
       input.parentElement.querySelector('.live-volume-value').textContent = target ?? '未设置';
     }
-    if (!pageEnded) setTimeout(refresh, 250);
+    if (!pageEnded) setTimeout(refresh, liveConnected() ? 0 : 500);
   }
 
   async function sendOperation(action, value) {

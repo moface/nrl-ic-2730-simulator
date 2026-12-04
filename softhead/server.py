@@ -33,7 +33,7 @@ DIST = ROOT / 'web'
 SESSION_COOKIE = 'softhead_session'
 OPERATOR_COOKIE = 'softhead_operator_session'
 OPERATOR_ASSETS = {'operator.html', 'operator.css', 'operator.mjs', 'lcd-render.mjs',
-                   'operator-display.mjs', 'head-protocol.mjs', 'receive-audio.mjs', 'ptt-controls.mjs', 'mic-worklet.js'}
+                   'operator-display.mjs', 'head-protocol.mjs', 'receive-audio.mjs', 'ptt-controls.mjs', 'mic-worklet.js', 'live-transport.mjs'}
 OPERATOR_ACTIONS = {'activity', 'ptt-sync', 'tx-start', 'tx-stop', 'tx-audio'}
 SESSION_SECONDS = 12 * 60 * 60
 
@@ -371,7 +371,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
     def operator_route_allowed(self):
         if self.command == 'POST':
             return self.route == '/live/action'
-        return self.route in ('/mock/operator.html', '/live/state', '/audio') or self.route.lstrip('/') in OPERATOR_ASSETS
+        return self.route in ('/mock/operator.html', '/live/state', '/live/socket', '/audio', '/tx-monitor') or self.route.lstrip('/') in OPERATOR_ASSETS
 
 
     @property
@@ -512,10 +512,19 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         return False
 
     def trusted(self):
+        if hasattr(self, '_socket_reply'):
+            return True
         return (self.headers.get('X-Softhead-Audio') == '1' and
                 self.headers.get('Sec-Fetch-Site') in (None, 'same-origin'))
 
+    def send_error(self, code, message=None, explain=None):
+        if hasattr(self, '_socket_reply'):
+            return self._socket_reply({'error': message or self.responses.get(code, ('Request failed',))[0]}, code)
+        return super().send_error(code, message, explain)
+
     def json_reply(self, data, code=200):
+        if hasattr(self, '_socket_reply'):
+            return self._socket_reply(data, code)
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -592,6 +601,16 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                 raise ValueError
             self.connection.settimeout(2)
             body = json.loads(self.rfile.read(size))
+        except (ValueError, TypeError, TimeoutError):
+            self.json_reply({'error': '无效操作'}, 400)
+            return
+        self.handle_live_action(body)
+
+    def handle_live_action(self, body):
+        if self.server.live is None:
+            self.json_reply({'error': '尚未配置 NRL 连接'}, 503)
+            return
+        try:
             action, value = body['action'], body['value']
             if action in ('tx-start', 'tx-stop', 'tx-audio'):
                 if not isinstance(value, str) or not re.fullmatch('[a-f0-9]{32}', value):
@@ -701,6 +720,22 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         else:
             super().do_GET()
 
+    def socket_context(self):
+        return self.server.extension.request_context(self)
+
+    def live_snapshot(self):
+        if self.server.live is None:
+            snapshot = {**empty_snapshot(), 'network_enabled': False, 'live_available': False}
+        else:
+            snapshot = dict(self.server.live.snapshot)
+        if self.operator_request:
+            snapshot['recording'] = self.server.recording_indicator()
+        if not (self.proxied or self.server.tls or
+                ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
+            snapshot['tx_enabled'] = False
+        self.server.extension.decorate_state(self, snapshot)
+        return snapshot
+
     def do_HEAD(self):
         if not self.redirect_panel() and self.authorized():
             if self.route.startswith('/recordings/file/'):
@@ -720,26 +755,20 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                 return
             self.json_reply({'client': self.server.extension.client, 'stylesheet': self.server.extension.stylesheet})
             return
+        if route == '/tx-monitor':
+            self.transmit_monitor()
+            return
+        if route == '/live/socket':
+            from .socket_transport import serve
+            serve(self)
+            return
         if route == '/live/state':
             with self.server.extension.request_context(self):
                 if not self.trusted():
                     self.send_error(403)
                     return
-                if self.server.live is None:
-                    snapshot = {**empty_snapshot(), 'network_enabled': False, 'live_available': False}
-                    if self.operator_request:
-                        snapshot['recording'] = self.server.recording_indicator()
-                    self.json_reply(snapshot)
-                    return
-                snapshot = dict(self.server.live.snapshot)
-                if self.operator_request:
-                    snapshot['recording'] = self.server.recording_indicator()
-                if not (self.proxied or self.server.tls or
-                        ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
-                    snapshot['tx_enabled'] = False
-                self.server.extension.decorate_state(self, snapshot)
-                self.json_reply(snapshot)
-                return
+                self.json_reply(self.live_snapshot())
+            return
         if route == '/recordings/state':
             if not self.trusted():
                 self.send_error(403)
@@ -834,6 +863,44 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
                         remaining -= len(data)
                 except OSError:
                     pass
+
+    def transmit_monitor(self):
+        from .socket_transport import REGISTRY_LOCK
+        if not self.trusted():
+            self.send_error(403)
+            return
+        owner_id = parse_qs(urlsplit(self.path).query).get('owner', [''])[0]
+        with REGISTRY_LOCK:
+            owner = getattr(self.server, 'socket_sessions', {}).get(owner_id)
+        if (owner is None or owner.closed or
+                owner.identity != (self.session_cookie, self.headers.get('Cookie', ''))):
+            self.send_error(403)
+            return
+        with self.socket_context():
+            head = self.server.live.active if self.server.live else None
+            if head is None:
+                self.send_error(503)
+                return
+            queue = head.tx_audio.subscribe()
+        try:
+            self.connection.settimeout(3)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            while not head.stop_event.is_set() and not owner.closed and self.session_alive():
+                try:
+                    session, frame = queue.get(timeout=.5)
+                    with owner.lock:
+                        own = session in owner.transmissions
+                    # Never deliver this page's own upload, even before its UI catches up.
+                    self.wfile.write(b'\x00' if own else b'\x01' + frame)
+                except Empty:
+                    self.wfile.write(b'\x00')
+        except OSError:
+            pass
+        finally:
+            head.tx_audio.unsubscribe(queue)
 
     def session_alive(self):
         expiry = getattr(self, 'auth_expiry', None)
