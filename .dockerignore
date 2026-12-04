@@ -1,4 +1,5 @@
 **
+!requirements.txt
 !softhead/
 !softhead/*.py
 !web/
