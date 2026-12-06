@@ -72,6 +72,17 @@ class SocketTests(unittest.TestCase):
         owner=next(m['connection'] for m in messages if m['type']=='ready')
         a=self.connect(base+'?channel=audio&owner='+owner,cookie);self.assertTrue(any(m['type']=='ready' for m in a.messages()))
         return c,a
+    def test_network_probe_is_readonly_rate_limited_and_does_not_touch_radio(self):
+        c = self.connect()
+        c.messages()
+        c.send({'id': 901, 'probe': True, 'action': 'tx-start', 'value': 'unused'})
+        response = next(m for m in c.messages() if m['type'] == 'probe')
+        self.assertEqual(response['id'], 901)
+        self.assertGreater(response['server_time'], 0)
+        c.send({'id': 902, 'probe': True})
+        self.assertFalse(any(m['type'] == 'probe' for m in c.messages()))
+        self.server.live.request.assert_not_called()
+
     def test_state_push_on_change_and_no_idle_repeated_snapshot(self):
         c=self.connect();messages=c.messages();self.assertEqual(sum(m['type']=='state' for m in messages),1)
         self.assertEqual(c.messages(),[])
@@ -137,6 +148,62 @@ class SocketTests(unittest.TestCase):
         # A late old-token stop cannot release the new press.
         a.send({'id':3,'action':'tx-stop','value':token});a.messages();self.assertEqual(ptt.owner,'33'*16)
         a.close();self.clients.remove(a);time.sleep(.05);self.assertIsNone(ptt.owner)
+
+    def test_late_audio_after_stop_keeps_connections_and_drops_old_payload(self):
+        c,a=self.pair();control=next(iter(self.server.socket_sessions.values()));old='ab'*16
+        c.send({'id':1,'action':'tx-start','value':old});c.messages()
+        c.send({'id':2,'action':'tx-stop','value':old});c.messages()
+        self.server.live.request.reset_mock()
+        a.binary(bytes.fromhex(old)+bytes([0x55])*100);time.sleep(.08)
+        self.assertFalse(control.closed)
+        self.server.live.request.assert_not_called()
+        c.send({'id':3,'action':'activity','value':'web'})
+        self.assertEqual(next(m['status'] for m in c.messages() if m['type']=='reply'),200)
+
+    def test_old_audio_after_fast_repress_does_not_release_new_ptt(self):
+        from collections import deque
+        from hashlib import sha256
+        from softhead.live_head import LiveHead,Ptt
+        head=object.__new__(LiveHead);head.allow_tx=True
+        endpoint=Mock(online=True);ptt=Ptt(endpoint.send);now=[10.0]
+        def operate(action,value):
+            try:head.act(action,value,now[0],endpoint,ptt,deque(),'on',True)
+            except ValueError as error:return str(error)
+            finally:self.server.live.snapshot={**self.server.live.snapshot,'tx_session':ptt.session_id}
+        self.server.live.request.side_effect=operate
+        c,a=self.pair();control=next(iter(self.server.socket_sessions.values()));old='ab'*16;new='cd'*16
+        c.send({'id':1,'action':'tx-start','value':old});c.messages()
+        c.send({'id':2,'action':'tx-stop','value':old});c.messages();now[0]+=.01
+        c.send({'id':3,'action':'tx-start','value':new});c.messages()
+        a.binary(bytes.fromhex(old)+bytes([0x55])*100);time.sleep(.08)
+        frame=bytes(range(100));a.binary(bytes.fromhex(new)+frame);time.sleep(.08)
+        self.assertFalse(control.closed);self.assertEqual(ptt.owner,new)
+        self.assertIn(frame,ptt.audio);self.assertNotIn(bytes([0x55])*100,ptt.audio)
+        # HTTP fallback stops the press without removing its socket token first.
+        self.server.live.request('tx-stop',new)
+        a.binary(bytes.fromhex(new)+frame);time.sleep(.08)
+        self.assertFalse(control.closed);self.assertIsNone(ptt.owner)
+        self.assertNotEqual(self.server.live.snapshot['tx_session'],sha256(new.encode()).hexdigest())
+
+    def test_actual_audio_timeout_remains_a_fatal_audio_error(self):
+        c,a=self.pair();control=next(iter(self.server.socket_sessions.values()));token='ef'*16
+        c.send({'id':1,'action':'tx-start','value':token});c.messages()
+        self.server.live.request.side_effect=lambda action,value: 'PTT 已释放（音频上传中断超过 1.2 秒），请重新按下' if action=='tx-audio' else None
+        a.binary(bytes.fromhex(token)+bytes([0x55])*100);time.sleep(.08)
+        self.assertTrue(control.closed)
+
+    def test_client_diagnostics_are_sanitized_and_never_execute_radio_actions(self):
+        from unittest.mock import patch
+        c=self.connect();c.messages();self.server.live.request.reset_mock()
+        with patch('builtins.print') as output:
+            c.send({'id':90,'diagnostic':{'event':'release','reason':'页面失焦',
+                'session':'a'*32,'online':True,'elapsed_ms':123,'cookie':'private','audio':'private'}})
+            c.messages(.1)
+            records=[json.loads(call.args[0]) for call in output.call_args_list if call.args]
+        record=next(x for x in records if x.get('event')=='client-diagnostic')
+        self.assertEqual(record['details']['session'],'a'*8)
+        self.assertNotIn('cookie',record['details']);self.assertNotIn('audio',record['details'])
+        self.server.live.request.assert_not_called()
 
     def test_heartbeat_preserves_quiet_connection_without_radio_activity(self):
         c=self.connect();c.messages();messages=c.messages(5.1)

@@ -39,3 +39,31 @@ export function recordingStatus(recording) {
   if (!recording.enabled) return { code: 'off', text: '录音已关闭' };
   return recording.active ? { code: 'active', text: '正在录音' } : { code: 'waiting', text: '录音已开启 · 等待音频' };
 }
+
+
+export function networkIndicators(state, timing = {}) {
+  const browser = Number.isFinite(timing.browserMs) && timing.browserAge < 15 && timing.connected ? timing.browserMs : null;
+  const metric = (name, expiry) => {
+    const sample = state?.network_metrics?.[name];
+    const age = Number.isFinite(timing.serverNow) && Number.isFinite(sample?.at) ? timing.serverNow - sample.at : Infinity;
+    return state?.online && state?.network_enabled !== false && age >= -1 && age < expiry && Number.isFinite(sample?.ms) ? sample.ms : null;
+  };
+  return [
+    [browser, '浏览器 ↔ 软机头后端往返延迟，约每 5 秒更新', 50, 500],
+    [metric('nrl', 6), '软机头后端 ↔ NRL 心跳应答耗时，约每 2 秒更新', 50, 500],
+    [metric('host', 45), '软机头后端经 NRL 到机身的整体应答耗时，空闲时约每 15 秒更新', 50, 500],
+  ].map(([ms, label, good, slow]) => ({ text: ms === null ? '—' : `${Math.round(ms)}ms`,
+    tone: ms === null ? 'unknown' : Math.round(ms) < good ? 'good' : Math.round(ms) < slow ? 'slow' : 'bad',
+    title: label }));
+}
+export function renderNetworkStatus(element, state, timing) {
+  if (!element) return;
+  if (!element.classList.contains('network-status')) {
+    element.classList.add('network-status'); element.replaceChildren();
+    for (let i = 0; i < 3; i++) { const item = document.createElement('span'); item.tabIndex = 0; element.append(item); }
+  }
+  networkIndicators(state, timing).forEach((metric, i) => {
+    const item = element.children[i]; item.textContent = metric.text;
+    item.dataset.quality = metric.tone; item.title = metric.title; item.setAttribute('aria-label', metric.title);
+  });
+}

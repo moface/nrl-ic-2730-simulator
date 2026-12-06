@@ -1,14 +1,19 @@
 import { transportFor } from './live-transport.mjs';
 import { mountReceiveAudio } from './receive-audio.mjs';
 import { mountPtt } from './ptt-controls.mjs';
-import { machineStatus, mainDisplay, recordingStatus } from './operator-display.mjs';
+import { machineStatus, mainDisplay, recordingStatus, renderNetworkStatus } from './operator-display.mjs';
 
 const api = new URL('./', import.meta.url);
 const $ = selector => document.querySelector(selector);
 const headers = { 'X-Softhead-Audio': '1', 'Content-Type': 'application/json' };
 let state = null, closed = false, polling = null, displayKey = '';
 const notice = $('#operatorNotice');
-function warn(text = '') { notice.textContent = text; notice.hidden = !text; }
+let generalNotice = '', pttError = '', pttBlocked = '';
+function renderNotice() {
+  const text = pttError || pttBlocked || generalNotice;
+  notice.textContent = text; notice.hidden = !text;
+}
+function warn(text = '') { generalNotice = text; renderNotice(); }
 const receive = mountReceiveAudio($('#audioControls'), new URL('audio', api).href, {
   compact: true, followRadio: true, explicitUnlock: true, initialDenoise: !/iPhone|iPad|iPod/i.test(navigator.userAgent),
 });
@@ -20,7 +25,6 @@ async function httpSend(action, value) {
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.error) throw new Error(response.status === 401 ? '登录已过期，请刷新页面重新登录' : result?.error || `请求失败（HTTP ${response.status}）`);
-  if (action === 'tx-start') warn();
 }
 async function send(action, value, audio) {
   return transport.send(action, value, audio, httpSend);
@@ -28,7 +32,10 @@ async function send(action, value, audio) {
 const transmit = mountPtt({
   onLocalTransmit: active => receive.setLocalTransmit(active),
   buttons: [$('#operatorPtt')], send, worklet: new URL('mic-worklet.js', api).href,
-  notify: warn, onBlocked: warn, onLevel: receive.setTransmitLevel, spaceShortcut: true,
+  notify: warn,
+  onDiagnostic: event => transport.report(event),
+  onError: text => { pttError = text; renderNotice(); },
+  onBlocked: text => { pttBlocked = text; renderNotice(); }, onLevel: receive.setTransmitLevel, spaceShortcut: true,
   onStatus(text, warning) {
     $('#pttStatus').textContent = text || '按住发射，松手停止';
     $('#pttStatus').classList.toggle('warning', Boolean(warning));
@@ -36,6 +43,7 @@ const transmit = mountPtt({
   onActivity() { if (state?.network_enabled) send('activity', 'web').catch(() => {}); },
 });
 function render() {
+  renderNetworkStatus($('#operatorNetwork'), state, transport.networkTiming());
   const status = machineStatus(state);
   $('#machineStatus').dataset.state = status.code;
   $('#machineStatus span').textContent = status.text;
@@ -70,6 +78,7 @@ async function refresh() {
     render();
   } catch (error) {
     transmit.setState(null);receive.setRadioReady(false);state = null;
+    renderNetworkStatus($('#operatorNetwork'), null, transport.networkTiming());
     $('#mainScreen').dataset.lit = 'false';$('#mainScreen').dataset.tx = 'false';$('#lcdContent').innerHTML = '';displayKey = '';
     $('#mainScreen').setAttribute('aria-label','回显连接中断');
     $('#displayHint').textContent = '等待恢复机身状态';

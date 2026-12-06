@@ -68,3 +68,14 @@ test('audio failure immediately removes transmit availability', async t => {
   const transport=await client(t);transport.audio.close();await pause(1);
   await assert.rejects(transport.send('tx-start','ab'.repeat(16),undefined,()=>{}),/未发送 PTT/);
 });
+
+test('network probes use the existing control socket and never replay radio actions', async t => {
+ const transport=await client(t);
+ const sent=transport.socket.sent.map(x=>JSON.parse(x));
+ const probe=sent.find(x=>x.probe===true);assert.ok(probe);assert.equal(probe.action,undefined);
+ transport.socket.message({type:'probe',id:probe.id,server_time:1234});
+ const timing=transport.networkTiming();assert.ok(timing.browserMs>=0);assert.ok(timing.serverNow>=1234);
+ transport.socket.message({type:'heartbeat',server_time:1235});
+ assert.equal(transport.socket.sent.map(x=>JSON.parse(x)).filter(x=>x.probe).length,2);
+ transport.disconnect();assert.equal(transport.networkTiming().connected,false);
+});

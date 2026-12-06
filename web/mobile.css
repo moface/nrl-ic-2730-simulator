@@ -81,9 +81,6 @@ html{touch-action:pan-y;overscroll-behavior-y:none}
 /* Let the browser scroll from controls too; pointercancel ends panel holds. */
 .mobile-page .mobile-band-keys button,.mobile-page .mobile-function-row button,.mobile-page button,.mobile-page [data-knob],.mobile-page .knob-half,.mobile-page #ptt,.mobile-page .mic-ptt{touch-action:pan-y}
 
-/* Compact foreground screen-lock status beside the power lamp. */
-#mobileWakeLock{min-width:56px;min-height:32px;padding:4px 5px;border:1px solid #495347;border-radius:7px;background:#252e27;color:#a7b49b;font:10px Arial;letter-spacing:0;touch-action:pan-y}
-#mobileWakeLock.is-active{border-color:#9ab37b;color:#d7e9bb;background:#35442e}
 
 /* PTT is a held transmission control: movement must not start native scrolling. */
 .mobile-page #ptt,.mobile-page #micPtt{touch-action:none}
@@ -93,3 +90,19 @@ html{touch-action:pan-y;overscroll-behavior-y:none}
 @keyframes mobile-loading-spin{to{transform:rotate(360deg)}}
 
 .mobile-page .panel-audio{grid-template-columns:minmax(0,1fr);align-items:start}.mobile-page .panel-audio .listen-controls{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:10px}.mobile-page .panel-audio .listen-channel{min-width:0;max-width:none}.mobile-page .panel-audio .listen-status{font-size:10px;line-height:1.4}.mobile-page .panel-audio .audio-levels{grid-column:1/-1;grid-row:auto;grid-template-columns:1fr 1fr;gap:12px}
+
+.mobile-display-actions #recordingLink{white-space:nowrap;min-width:0;padding:7px 8px}
+
+/* Shared timing indicators and plain utility links fit beside power on mobile. */
+.mobile-page .mobile-display-heading{gap:4px}
+.mobile-page #mobilePowerSlot{gap:5px;flex:none}
+.mobile-page .mobile-display-actions{gap:5px;flex:none}
+.mobile-page .mobile-display-actions a.mobile-text-link{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:0;margin:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;font:10px Arial,sans-serif;letter-spacing:0;white-space:nowrap;text-decoration:none;color:#c4d1b2}
+.mobile-page .mobile-display-actions a.mobile-text-link:hover{text-decoration:underline}
+.mobile-page #mobileMicToggle{min-width:32px;width:32px;padding:5px}
+.mobile-page #mobileMicToggle span{display:none}
+.mobile-page .mock-badge.mobile-network-status{flex:1;justify-content:center;gap:12px;min-width:0;white-space:nowrap}
+.mobile-page .mock-badge.mobile-network-status>span{display:inline-block;min-width:0;font-size:9px;flex:none}
+.mobile-page .mock-badge.mobile-network-status>span+span::before{left:-8px}
+
+@media(max-width:350px){.mobile-page .mock-badge.mobile-network-status{gap:8px}.mobile-page .mock-badge.mobile-network-status>span{font-size:8px}.mobile-page .mock-badge.mobile-network-status>span+span::before{left:-6px}.mobile-page .mobile-display-actions a.mobile-text-link{font-size:9px}}

@@ -14,3 +14,17 @@ html,body,body *{-webkit-user-select:none;user-select:none;-webkit-touch-callout
 @media(max-width:600px){.panel-audio{grid-template-columns:minmax(0,1fr)}.panel-audio .listen-controls{display:grid;grid-template-columns:1fr 1fr;width:100%}.panel-audio .listen-channel{min-width:0;max-width:none}.panel-audio>.audio-levels{grid-column:1/-1}.listen-controls .listen-toggle{min-height:38px}.audio-card .panel-audio{grid-template-columns:minmax(0,1fr)}}
 
 .audio-unlock{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid #687a54;border-radius:6px;background:#293225;color:#cedbbb;font-size:11px;line-height:1.5}.audio-unlock[hidden]{display:none!important}.audio-unlock button{flex-shrink:0;min-height:32px;padding:6px 12px;border:1px solid #c7d79c;border-radius:5px;background:#c7d79c;color:#26301d;font-size:11px}
+
+.audio-unlock-host{position:relative}
+.audio-unlock.audio-unlock-overlay{position:absolute;inset:0;z-index:40;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;margin:0;padding:24px;border:1px solid #d2a79d99;border-radius:22px;background:linear-gradient(135deg,#f2d7d1e8,#e4d2ceeb);backdrop-filter:blur(3px);color:#543b37;text-align:center;box-shadow:inset 0 0 28px #fff7f133}
+.audio-unlock-overlay>span{display:grid;gap:8px;max-width:320px}.audio-unlock-overlay strong{font-size:18px;font-weight:650;letter-spacing:.4px}.audio-unlock-overlay small{font-size:12px;line-height:1.6;color:#745c57}
+.audio-unlock.audio-unlock-overlay button{min-height:40px;padding:9px 24px;border:1px solid #cb978c;border-radius:7px;background:#b4786d;color:#fffaf7;font-size:13px;font-weight:600;box-shadow:0 4px 16px #14010455}.audio-unlock.audio-unlock-overlay button:hover{background:#c38a7d}.audio-unlock.audio-unlock-overlay button:focus-visible{outline:2px solid #8c5e54;outline-offset:4px}
+.mobile-display>.audio-unlock.audio-unlock-overlay{border-radius:12px;padding:16px;gap:12px}.mobile-display .audio-unlock-overlay strong{font-size:16px}.mobile-display .audio-unlock-overlay small{font-size:11px}
+
+/* Link timing sits directly before the radio connection/power state. */
+.topbar-status{display:flex;align-items:center;justify-content:flex-end;gap:16px;flex:none}
+.operator-network-status{display:flex;align-items:center;gap:20px;font:11px ui-monospace,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+.operator-network-status>span{display:inline-block;position:relative;min-width:3ch;text-align:right;cursor:help;flex:none}
+.operator-network-status>span+span::before{content:"|";position:absolute;left:-12px;color:#7e8984;font-weight:400}
+.operator-network-status [data-quality="good"]{color:#b8d995}.operator-network-status [data-quality="slow"]{color:#e7bc75}.operator-network-status [data-quality="bad"]{color:#ef8b7f}.operator-network-status [data-quality="unknown"]{color:#7e8984}
+@media(max-width:600px){.topbar{flex-wrap:wrap}.topbar>div:first-child{flex-basis:100%}.topbar-status{margin-left:auto;gap:12px}.operator-network-status{font-size:10px;gap:16px}.operator-network-status>span+span::before{left:-10px}}

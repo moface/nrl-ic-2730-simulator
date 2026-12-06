@@ -46,6 +46,8 @@ class NrlEndpoint:
         self.identity = identity
         self.host_ssid = host_ssid
         self.last_reply = None
+        self.network_metrics = {'nrl': None, 'host': None}
+        self._heartbeat_sent = self._host_probe_sent = None
         self.address = address
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -82,11 +84,16 @@ class NrlEndpoint:
                 self.target = targets[0][4]
                 self.socket.connect(self.target)
                 self.last_reply = None
+                self.network_metrics = {'nrl': None, 'host': None}
+                self._heartbeat_sent = self._host_probe_sent = None
         self.send(2, status=status)
+        self._heartbeat_sent = time.monotonic()
 
     def send(self, kind, payload=b'', status=0):
         try:
             self.socket.send(self.identity.packet(kind, payload, status))
+            if kind == 6 and payload == bytes.fromhex('fef0fd'):
+                self._host_probe_sent = time.monotonic()
         except OSError:
             DNS_CACHE.invalidate(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
             self.last_dns_check = 0
@@ -106,16 +113,26 @@ class NrlEndpoint:
         if packet.ssid == self.identity.ssid:
             if packet.kind in (2, 3):
                 self.last_reply = time.monotonic()
+                self._measure('nrl', self._heartbeat_sent, self.last_reply, 2)
+                self._heartbeat_sent = None
             return None
         if packet.ssid != self.host_ssid or packet.model != 14:
             return None
         if packet.kind == 1 and len(packet.payload) == 100:
             return packet
         if packet.kind == 6 and packet.payload:
+            if packet.payload == bytes.fromhex('fef1fd'):
+                self._measure('host', self._host_probe_sent, time.monotonic(), 3.4)
+                self._host_probe_sent = None
             return packet
         if packet.kind == 5 and not packet.payload:
             return packet
         return None
+
+    def _measure(self, lane, sent, received, limit):
+        # Observe existing request/reply pairs only; never send extra radio probes.
+        if sent is not None and 0 <= received - sent < limit:
+            self.network_metrics[lane] = {'ms': round((received - sent) * 1000, 1), 'at': time.time()}
 
     def send_control(self, payload):
         if not self.online:

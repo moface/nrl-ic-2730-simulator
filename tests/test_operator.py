@@ -104,11 +104,16 @@ class OperatorApiTests(unittest.TestCase):
         recorder=SimpleNamespace(enabled=False,writing=set(),error=None,status=Mock(side_effect=AssertionError('No file scan for status')))
         self.server.recorder=recorder
         cookie=self.login()
+        _, headers, _ = self.request('/softhead/', {'password':'operator'}, form=True)
+        panel_cookie = headers['Set-Cookie'].split(';', 1)[0]
         for enabled,writing,error in [(False,set(),None),(True,set(),None),(True,{'test.mp3'},None),(False,set(),'encoder failed')]:
             recorder.enabled,recorder.writing,recorder.error=enabled,writing,error
             code,_,body=self.request('/softhead/operator/live/state',cookie=cookie)
             self.assertEqual(code,200)
             self.assertEqual(json.loads(body)['recording'],{'enabled':enabled,'active':bool(enabled and writing),'error':bool(error)})
+            panel_code, _, panel_body = self.request('/softhead/debug/live/state', cookie=panel_cookie)
+            self.assertEqual(panel_code, 200)
+            self.assertEqual(json.loads(panel_body)['recording'], json.loads(body)['recording'])
         self.server.live=None
         self.assertIn('recording',json.loads(self.request('/softhead/operator/live/state',cookie=cookie)[2]))
         recorder.status.assert_not_called()

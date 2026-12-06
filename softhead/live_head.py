@@ -774,6 +774,7 @@ class LiveHead:
             lock_bits = cells[0x1f] if endpoint.online and power == 'on' else None
             locked = bool(lock_bits & 0x08) if lock_bits is not None else None
             self.snapshot = {'online': endpoint.online, 'lcd': lcd, 'power': power,
+                             'network_metrics': getattr(endpoint, 'network_metrics', {}).copy(),
                              'meter': meter, 'meter_bytes': meter_bytes, 'flags': flags, 'locked': locked, 'dial_ready': self.dial_counts is not None, 'volume_targets': self.volume_targets.copy(),
                              'sql_targets': self.sql_targets.copy(),
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,

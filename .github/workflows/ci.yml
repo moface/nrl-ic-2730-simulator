@@ -19,4 +19,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: node --test tests/browser-transport.test.mjs tests/browser-transmit-monitor.test.mjs tests/browser-playback-mix.test.mjs
+      - run: node --test tests/browser-transport.test.mjs tests/browser-transmit-monitor.test.mjs tests/browser-playback-mix.test.mjs tests/browser-ptt-recovery.test.mjs tests/browser-network-status.test.mjs

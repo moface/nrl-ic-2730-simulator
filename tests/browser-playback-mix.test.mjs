@@ -63,3 +63,20 @@ test('no AudioContext is created before a trusted user activation',t=>{
  bus.unlock({isTrusted:true,type:'pointerdown',pointerType:'touch'});assert.equal(bus.ensure(),null);
  bus.unlock({isTrusted:true,type:'click'});assert.ok(bus.ensure());
 });
+
+
+test('initial sound overlay stays dismissed after Safari output interruptions', t => {
+ const {bus}=fixture(t);
+ bus.context.state='suspended';
+ assert.equal(bus.needsUnlockPrompt(),true);
+ bus.unlock({isTrusted:true,type:'click'});
+ assert.equal(bus.needsUnlockPrompt(),true); // A gesture alone is not successful playback.
+ bus.context.state='running';
+ assert.equal(bus.needsUnlockPrompt(),false);
+ for(const state of ['interrupted','suspended','running','closed']) {
+  bus.context.state=state;
+  assert.equal(bus.needsUnlockPrompt(),false);
+ }
+ const fresh=new PlaybackBus();
+ assert.equal(fresh.needsUnlockPrompt(),true); // A new page still needs initial activation.
+});

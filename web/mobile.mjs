@@ -121,6 +121,10 @@ async function mount() {
   const functions = [...radio.querySelectorAll('.function-keys button')];
   $('#mobileLcdSlot').append(lcd);
   $('#mobilePowerSlot').append(power, lamp);
+  const networkStatus = $('.mock-badge');
+  networkStatus.classList.add('mobile-network-status');
+  networkStatus.removeAttribute('aria-hidden');
+  $('#mobilePowerSlot').after(networkStatus);
   groups.forEach((controls, band) => {
     const group = $(`[data-mobile-band="${band}"]`);
     group.querySelector('.mobile-vol-slot').append(controls.vol);
@@ -163,69 +167,35 @@ async function mount() {
   $('#mobileAudioStatusSlot').hidden = true;
   // Mobile keeps the tuned defaults; desktop retains all audio controls.
   controls.querySelector('.audio-gain')?.remove();
-  // Show the actual OS lock state, rather than assuming a request was granted.
+  // Keep foreground wake-lock behavior automatic, without a toolbar button.
   const listenButtons = [...controls.querySelectorAll('.listen-controls .listen-toggle')];
-  const wakeButton = document.createElement('button');
-  wakeButton.id = 'mobileWakeLock';
-  wakeButton.type = 'button';
-  $('#mobilePowerSlot').append(wakeButton);
-  let screenLock = null, lockPending = false, pageLeaving = false, keepAwake = true, lockError = '';
-  const wantsScreen = () => keepAwake && !pageLeaving && !document.hidden && listenButtons.some(button => button.getAttribute('aria-pressed') === 'true');
-  function renderScreenLock() {
-    const active = !!screenLock && !screenLock.released;
-    wakeButton.textContent = !navigator.wakeLock ? '常亮不可用' : active ? '常亮中' :
-      lockPending ? '申请常亮' : !keepAwake ? '常亮关闭' : lockError ? '常亮重试' : '常亮待机';
-    wakeButton.setAttribute('aria-pressed', String(active));
-    wakeButton.classList.toggle('is-active', active);
-    wakeButton.title = lockError || (active ? '已获得系统常亮许可，点击关闭' : '监听时保持屏幕常亮，点击重试');
-  }
+  let screenLock = null, lockPending = false, pageLeaving = false;
+  const wantsScreen = () => !pageLeaving && !document.hidden && listenButtons.some(button => button.getAttribute('aria-pressed') === 'true');
   async function updateScreenLock() {
-    if (!navigator.wakeLock) { renderScreenLock(); return; }
+    if (!navigator.wakeLock) return;
     if (!wantsScreen()) {
       const old = screenLock;
       screenLock = null;
       if (old) await old.release().catch(() => {});
-      renderScreenLock();
       return;
     }
     if (screenLock && !screenLock.released || lockPending) return;
     lockPending = true;
-    renderScreenLock();
     try {
       const next = await navigator.wakeLock.request('screen');
       if (!wantsScreen()) await next.release();
       else {
         screenLock = next;
-        lockError = '';
         next.addEventListener('release', () => {
-          if (screenLock === next) {
-            screenLock = null;
-            if (wantsScreen()) lockError = '系统已取消常亮许可，点击重试。';
-            renderScreenLock();
-          }
+          if (screenLock === next) screenLock = null;
         });
       }
-    } catch (error) {
-      lockError = `Safari未允许保持常亮：${error.message || error.name || '系统拒绝'}。可点击重试。`;
-    } finally { lockPending = false; renderScreenLock(); }
+    } catch {} finally { lockPending = false; }
   }
-  wakeButton.addEventListener('click', async () => {
-    releaseTouches();
-    if (!navigator.wakeLock) {
-      alert('此浏览器没有提供屏幕常亮接口。可以在 iPhone 设置 → 显示与亮度 → 自动锁定中调整锁屏时间。');
-      return;
-    }
-    keepAwake = !(screenLock && !screenLock.released);
-    lockError = '';
-    await updateScreenLock();
-    if (lockError) alert(lockError);
-  });
   const listenObserver = new MutationObserver(updateScreenLock);
   for (const button of listenButtons) listenObserver.observe(button, { attributes: true, attributeFilter: ['aria-pressed'] });
   document.addEventListener('visibilitychange', updateScreenLock);
-  document.addEventListener('pointerdown', event => {
-    if (!event.target.closest('#mobileWakeLock')) updateScreenLock();
-  }, { passive: true });
+  document.addEventListener('pointerdown', updateScreenLock, { passive: true });
   window.addEventListener('pagehide', () => { pageLeaving = true; updateScreenLock(); });
   window.addEventListener('pageshow', () => { pageLeaving = false; updateScreenLock(); });
   updateScreenLock();

@@ -93,6 +93,25 @@ def serve(handler):
             control = ControlSession(handler)
             sessions[control.id] = control
     upgraded = False
+    close_reason = 'peer-eof'
+    stale_reported = set()
+    diagnostics_at = monotonic()
+    diagnostics_count = 0
+
+    def trace(event, **fields):
+        print(json.dumps({'component': 'browser-transport', 'event': event,
+                          'connection': control.id[:8], 'channel': 'audio' if audio else 'control',
+                          'role': 'operator' if handler.operator_request else 'panel',
+                          **fields}, ensure_ascii=False), flush=True)
+
+    def drop_stale(token_hash):
+        # At most one metadata record per ended press; never record microphone bytes.
+        if token_hash not in stale_reported:
+            if len(stale_reported) >= 64:
+                stale_reported.clear()
+            stale_reported.add(token_hash)
+            trace('stale-audio-dropped', session=token_hash[:8])
+
     try:
         ws = WSConnection(ConnectionType.SERVER)
         ws.initiate_upgrade_connection([(k.lower().encode('ascii'), v.encode('latin1')) for k, v in handler.headers.items()], handler.path)
@@ -103,6 +122,7 @@ def serve(handler):
         handler.wfile.flush()
         handler.close_connection = True
         upgraded = True
+        trace('opened')
         handler.connection.settimeout(2)
 
         def send(data):
@@ -115,9 +135,11 @@ def serve(handler):
         while not control.closed:
             now = monotonic()
             if getattr(handler, 'auth_expiry', None) is not None and time() >= handler.auth_expiry:
+                close_reason = 'login-expired'
                 handler.connection.sendall(ws.send(CloseConnection(code=1008, reason='Login expired')))
                 break
             if now - last_peer > 15:
+                close_reason = 'peer-heartbeat-timeout'
                 break
             if not audio and now - checked >= .02:
                 checked = now
@@ -125,10 +147,10 @@ def serve(handler):
                     state = handler.live_snapshot()
                 encoded = json.dumps(state, ensure_ascii=False, separators=(',', ':'))
                 if encoded != last_state:
-                    send({'type': 'state', 'state': state})
+                    send({'type': 'state', 'state': state, 'server_time': time()})
                     last_state = encoded
             if now - heartbeat >= 5:
-                send({'type': 'heartbeat'})
+                send({'type': 'heartbeat', 'server_time': time()})
                 handler.connection.sendall(ws.send(Ping(payload=b'alive')))
                 heartbeat = now
             pending = getattr(handler.connection, 'pending', lambda: 0)()
@@ -143,6 +165,7 @@ def serve(handler):
                 if isinstance(event, Ping):
                     handler.connection.sendall(ws.send(event.response()))
                 elif isinstance(event, CloseConnection):
+                    close_reason = f'peer-close-{event.code}'
                     handler.connection.sendall(ws.send(event.response()))
                     return
                 elif isinstance(event, (TextMessage, BytesMessage)):
@@ -159,14 +182,29 @@ def serve(handler):
                         if not isinstance(payload, bytes) or not 116 <= len(payload) <= 616 or (len(payload) - 16) % 100:
                             raise ValueError('Invalid audio record')
                         token = payload[:16].hex()
+                        token_hash = sha256(token.encode()).hexdigest()
                         with control.lock:
                             live = control.tokens.get(token)
+                            known_press = token_hash in control.transmissions
                         with handler.socket_context():
                             if live is None or live is not handler.server.live:
+                                if known_press:
+                                    drop_stale(token_hash)
+                                    continue
                                 raise ValueError('PTT session expired')
                             frames = [payload[i:i+100] for i in range(16, len(payload), 100)]
                             error = live.request('tx-audio', (token, frames))
                         if error:
+                            # HTTP stop may finish before the control socket removes
+                            # its token. Old audio must not close a newer press.
+                            if (error == 'PTT 已释放，请重新按下' and known_press and
+                                    getattr(live, 'snapshot', {}).get('tx_session') != token_hash):
+                                with control.lock:
+                                    control.tokens.pop(token, None)
+                                drop_stale(token_hash)
+                                continue
+                            close_reason = 'audio-rejected'
+                            trace('audio-rejected', session=token_hash[:8], error=error)
                             send({'type': 'audio-error', 'error': error})
                             return
                     else:
@@ -175,6 +213,34 @@ def serve(handler):
                         message = json.loads(payload)
                         if not isinstance(message, dict) or not isinstance(message.get('id'), int):
                             raise ValueError('Invalid command')
+                        if message.get('probe') is True:
+                            if monotonic() - getattr(control, 'last_probe', -100) >= 4:
+                                control.last_probe = monotonic()
+                                send({'type': 'probe', 'id': message['id'], 'server_time': time()})
+                            continue
+                        if 'diagnostic' in message:
+                            details = message['diagnostic']
+                            if not isinstance(details, dict):
+                                continue
+                            stamp = monotonic()
+                            if stamp - diagnostics_at >= 1:
+                                diagnostics_at, diagnostics_count = stamp, 0
+                            diagnostics_count += 1
+                            if diagnostics_count > 20:
+                                continue
+                            safe = {}
+                            for key in ('event', 'phase', 'reason', 'error', 'session', 'control', 'mic_state', 'end_reason'):
+                                value = details.get(key)
+                                if isinstance(value, str):
+                                    safe[key] = value[:8 if key == 'session' else 160 if key in ('phase', 'reason') else 32]
+                            for key in ('online', 'host_fresh', 'busy', 'tx', 'tx_confirmed'):
+                                if type(details.get(key)) is bool:
+                                    safe[key] = details[key]
+                            value = details.get('elapsed_ms')
+                            if type(value) in (int, float) and 0 <= value <= 86400000:
+                                safe['elapsed_ms'] = round(value)
+                            trace('client-diagnostic', details=safe)
+                            continue
                         result = []
                         handler._socket_reply = lambda body, code=200: result.append((body, code))
                         original = handler.headers
@@ -201,10 +267,18 @@ def serve(handler):
                             handler.headers = original
                             del handler._socket_reply
                         body, code = result[-1] if result else ({'error': 'No command result'}, 500)
+                        if message.get('action') in ('tx-start', 'tx-stop'):
+                            trace('command-result', action=message['action'], status=code,
+                                  error=body.get('error'),
+                                  session=sha256(str(message.get('value', '')).encode()).hexdigest()[:8])
                         send({'type': 'reply', 'id': message['id'], 'status': code, **body})
-    except (OSError, ValueError, KeyError, TypeError, LocalProtocolError, RemoteProtocolError):
-        pass
+    except (OSError, ValueError, KeyError, TypeError, LocalProtocolError, RemoteProtocolError) as error:
+        close_reason = type(error).__name__
+        trace('transport-error', error_type=type(error).__name__, errno=getattr(error, 'errno', None),
+              reason=str(error)[:120] if isinstance(error, ValueError) else None)
     finally:
+        if upgraded:
+            trace('closed', reason=close_reason)
         if not upgraded:
             handler.close_connection = True
         if audio:

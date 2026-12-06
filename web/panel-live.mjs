@@ -1,3 +1,5 @@
+import { renderNetworkStatus } from './network-status.mjs';
+import { reportDiagnostic, networkTimingFor } from './live-transport.mjs';
 import { mountExtension } from './extensions.mjs';
 import { displayMeterLevel, parseDisplayText } from './head-protocol.mjs';
 import { mountReceiveAudio } from './receive-audio.mjs';
@@ -114,6 +116,7 @@ export function mountRealPanel() {
   let operationError = '';
   let restartFailure = null;
   let pttBlocked = '';
+  let pttError = '';
   let loginExpired = false;
   let hasPolled = false;
   const show = text => {
@@ -159,7 +162,7 @@ export function mountRealPanel() {
       }
     }
     if (state && restartFailure && (state.dial_ready || !state.network_enabled || state.station !== restartFailure.station)) restartFailure = null;
-    const warning = (state && restartFailure && restartFailure.station === state.station ? restartFailure.message : '') || issue || operationError || pttBlocked;
+    const warning = (state && restartFailure && restartFailure.station === state.station ? restartFailure.message : '') || issue || operationError || pttError || pttBlocked;
     const text = restarting ? message : state?.dial_sync_phase && !backgroundSync ? '正在同步机身显示与调谐计数…' : warning || message;
     if (notice.textContent !== text) notice.textContent = text;
     notice.classList.toggle('notice-warning', !!warning || restarting);
@@ -176,7 +179,7 @@ export function mountRealPanel() {
   networkButton.className = 'network-button';
   networkButton.textContent = '联网';
   networkButton.disabled = true;
-  $('.debug-link').before(networkButton);
+  $('#recordingLink').before(networkButton);
   let networkPending = false;
   let restarting = false;
   const displayCache = [null, null];
@@ -211,6 +214,8 @@ export function mountRealPanel() {
       command(action, value, audio, debug + 'live/action'),
     onLocalTransmit: active => receive?.setLocalTransmit(active),
     worklet: debug + 'mic-worklet.js', notify: warn, onLevel: receive?.setTransmitLevel, spaceShortcut: true,
+    onDiagnostic: event => reportDiagnostic(debug + 'live/action', event),
+    onError: text => { pttError = text; renderNotice(); },
     onStatus: (text, warn) => {
       pttStatus.textContent = text;
       pttStatus.classList.toggle('ptt-status-warning', !!warn);
@@ -418,7 +423,23 @@ export function mountRealPanel() {
     return index < 0 ? null : index;
   }
 
+  function renderRecordingLink() {
+    const link = $('#recordingLink');
+    if (!link) return;
+    const recording = state?.recording;
+    const status = !recording ? 'unknown' : recording.error ? 'error' : recording.enabled ? 'on' : 'off';
+    const text = {on: '开启中', off: '已关闭', error: '异常', unknown: '状态未知'}[status];
+    const caption = `录音${text}`;
+    if (link.textContent !== caption) link.textContent = caption;
+    link.dataset.recordingStatus = status;
+    link.title = status === 'on' ? '录音已开启，有可归属的音频时自动保存；点击打开录音页' :
+      status === 'off' ? '录音已关闭；点击打开录音页' :
+      status === 'error' ? '录音异常；点击录音页查看详情' : '暂未取得录音状态；点击打开录音页';
+    link.setAttribute('aria-label', `录音${text}，新窗口打开录音页`);
+  }
+
   function render() {
+    renderRecordingLink();
     renderNotice();
     extension?.render?.(state);
     const online = !!state?.online;
@@ -451,8 +472,7 @@ export function mountRealPanel() {
     const phases = { handshake: '等待开机握手', pressing: '开机长按', waiting: '等待机身回显' };
     $('#status-mode').textContent = state && !networkEnabled ? '已脱网' : !online ? '连接中或离线' :
       phases[state.wake_phase] || (state.host_nrl_online === false ? '机身盒子离线' : on ? '机身开机' : state.power === 'off' ? '机身关机' : state.power_query === 'timeout' ? '机身电源未确认' : '正在查询机身电源');
-    liveBadge.textContent = state && !networkEnabled ? `${state.station || '软机头'} · 已脱网` :
-      online ? `实机连接 · ${state.station || '软机头'}` : '实机连接 · 未同步';
+    renderNetworkStatus(liveBadge, state, networkTimingFor(debug + 'live/action'));
     for (let i = 0; i < 2; i++) {
       const raw = lcd[i] || '';
       const scanRange = rows[i]?.scanRange;

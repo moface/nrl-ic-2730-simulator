@@ -198,6 +198,12 @@ export class PlaybackBus {
     }
   }
   mayStart() { return !!this.unlocked || navigator.userActivation?.hasBeenActive === true; }
+  needsUnlockPrompt() {
+    // Safari can briefly suspend/interrupt output while switching microphone
+    // sessions. A running output has already passed this page's initial gate.
+    if (this.context?.state === 'running') this.outputStarted = true;
+    return !this.outputStarted;
+  }
   ensure() {
     if ((!this.context || this.context.state === 'closed') && !this.mayStart()) return null;
     if (!this.context || this.context.state === 'closed') {
@@ -558,15 +564,22 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
   function updateUnlockPrompt() {
     if (!unlockNotice) return;
     const wanted = enabled || transmitMonitor.wantsPlayback();
-    unlockNotice.hidden = localTransmitting || !wanted || playback.context?.state === 'running';
+    unlockNotice.hidden = !playback.needsUnlockPrompt() || localTransmitting || !wanted;
   }
   const transmitMonitor = mountTransmitMonitor(section.querySelector('.listen-controls'), endpoint, !followRadio, { playback, onChange: updateUnlockPrompt });
   playback.onState = updateUnlockPrompt;
   if (explicitUnlock) {
     unlockNotice = document.createElement('div');
     unlockNotice.className = 'audio-unlock'; unlockNotice.hidden = true;
-    unlockNotice.innerHTML = '<span role="status">声音尚未启用，点击允许本页播放。</span><button type="button">启用声音</button>';
-    section.append(unlockNotice);
+    unlockNotice.innerHTML = '<span role="status">声音尚未启用，点击按钮或页面启用声音。</span><button type="button">启用声音</button>';
+    const overlayHost = document.querySelector('.mobile-display') ||
+      document.querySelector('.radio-wrap') || document.querySelector('.radio-card');
+    if (overlayHost) {
+      overlayHost.classList.add('audio-unlock-host');
+      unlockNotice.classList.add('audio-unlock-overlay');
+      unlockNotice.innerHTML = '<span role="status"><strong>声音尚未启用</strong><small>点击按钮或页面启用声音</small></span><button type="button">启用声音</button>';
+      overlayHost.append(unlockNotice);
+    } else section.append(unlockNotice);
     unlockNotice.querySelector('button').addEventListener('click', event => {
       playback.unlock(event);
       if (enabled) { resumePlayback(); startWhenReady(); }

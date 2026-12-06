@@ -228,3 +228,18 @@ body[data-panel-mode="live"] .mic-feedback{display:none}
 @media(max-width:600px){.panel-audio{grid-template-columns:minmax(0,1fr)}.panel-audio .listen-controls{display:grid;grid-template-columns:1fr 1fr;width:100%}.panel-audio .listen-channel{min-width:0;max-width:none}.panel-audio>.audio-levels{grid-column:1/-1}.listen-controls .listen-toggle{min-height:38px}.audio-card .panel-audio{grid-template-columns:minmax(0,1fr)}}
 
 .audio-unlock{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid #687a54;border-radius:6px;background:#293225;color:#cedbbb;font-size:11px;line-height:1.5}.audio-unlock[hidden]{display:none!important}.audio-unlock button{flex-shrink:0;min-height:32px;padding:6px 12px;border:1px solid #c7d79c;border-radius:5px;background:#c7d79c;color:#26301d;font-size:11px}
+
+#recordingLink{white-space:nowrap}#recordingLink[data-recording-status=on]{color:#c7d79c}#recordingLink[data-recording-status=off]{color:#929c91}#recordingLink[data-recording-status=error],#recordingLink[data-recording-status=unknown]{color:#e3bf86}
+
+.audio-unlock-host{position:relative}
+.audio-unlock.audio-unlock-overlay{position:absolute;inset:0;z-index:40;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;margin:0;padding:24px;border:1px solid #d2a79d99;border-radius:22px;background:linear-gradient(135deg,#f2d7d1e8,#e4d2ceeb);backdrop-filter:blur(3px);color:#543b37;text-align:center;box-shadow:inset 0 0 28px #fff7f133}
+.audio-unlock-overlay>span{display:grid;gap:8px;max-width:320px}.audio-unlock-overlay strong{font-size:18px;font-weight:650;letter-spacing:.4px}.audio-unlock-overlay small{font-size:12px;line-height:1.6;color:#745c57}
+.audio-unlock.audio-unlock-overlay button{min-height:40px;padding:9px 24px;border:1px solid #cb978c;border-radius:7px;background:#b4786d;color:#fffaf7;font-size:13px;font-weight:600;box-shadow:0 4px 16px #14010455}.audio-unlock.audio-unlock-overlay button:hover{background:#c38a7d}.audio-unlock.audio-unlock-overlay button:focus-visible{outline:2px solid #8c5e54;outline-offset:4px}
+.mobile-display>.audio-unlock.audio-unlock-overlay{border-radius:12px;padding:16px;gap:12px}.mobile-display .audio-unlock-overlay strong{font-size:16px}.mobile-display .audio-unlock-overlay small{font-size:11px}
+
+/* Compact link timing replaces the old live connection label. */
+.mock-badge.network-status{display:flex;align-items:center;gap:20px;font-variant-numeric:tabular-nums;letter-spacing:0}
+.mock-badge.network-status>span{display:inline-block;position:relative;min-width:5ch;text-align:right;cursor:help;font-size:11px}
+.network-status [data-quality="good"]{color:#b8d995}.network-status [data-quality="slow"]{color:#e7bc75}.network-status [data-quality="bad"]{color:#ef8b7f}.network-status [data-quality="unknown"]{color:#7e8984}
+
+.mock-badge.network-status>span+span::before{content:"|";position:absolute;left:-12px;color:#7e8984;font-weight:400}

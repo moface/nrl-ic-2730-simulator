@@ -13,6 +13,16 @@ export function transportOwner(actionEndpoint) {
   return transports.get(base.href)?.connection || null;
 }
 
+export function reportDiagnostic(endpoint, event) {
+  const base = new URL('./', new URL(endpoint, document.baseURI));
+  transports.get(base.href)?.report(event);
+}
+
+export function networkTimingFor(endpoint) {
+  const base = new URL('./', new URL(endpoint, document.baseURI));
+  return transports.get(base.href)?.networkTiming() || {};
+}
+
 export class LiveTransport {
   constructor(base, headers) {
     this.base = base; this.headers = headers;
@@ -47,8 +57,15 @@ export class LiveTransport {
       if (socket !== this.socket) return;
       try {
         const message = JSON.parse(event.data); this.lastMessage = performance.now();
+        if (Number.isFinite(message.server_time)) { this.serverTime = message.server_time; this.serverSeen = performance.now(); }
         if (message.type === 'ready') {
-          this.connection = message.connection; this.retryMs = 1000; this.openAudio();
+          this.connection = message.connection; this.retryMs = 1000; this.openAudio(); this.probeNetwork();
+        } else if (message.type === 'heartbeat') {
+          this.probeNetwork();
+        } else if (message.type === 'probe') {
+          if (this.probe && message.id === this.probe.id) {
+            this.browserMs = performance.now() - this.probe.at; this.browserAt = performance.now(); this.probe = null;
+          }
         } else if (message.type === 'state') {
           this.snapshot = message.state; this.version++; this.wake();
         } else if (message.type === 'reply') {
@@ -66,6 +83,7 @@ export class LiveTransport {
     };
     socket.onclose = () => {
       if (socket !== this.socket) return;
+      this.browserMs = this.browserAt = this.serverTime = this.serverSeen = this.probe = null;
       this.connection = null; this.snapshot = null; this.version++; this.wake();
       this.audio?.close(); this.audioReady = false;
       for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(new Error('控制连接中断，操作未重放')); }
@@ -118,6 +136,23 @@ export class LiveTransport {
       error.status = response.status; throw error;
     }
     return response.json();
+  }
+  probeNetwork() {
+    if (!this.connected || this.socket.bufferedAmount > 4096) return;
+    const now = performance.now();
+    if (this.probe && now - this.probe.at < 4000) return;
+    const probe = { id: ++this.id, at: now };
+    this.probe = probe;
+    try { this.socket.send(JSON.stringify({ id: probe.id, probe: true })); } catch { this.probe = null; }
+  }
+  networkTiming() {
+    const now = performance.now();
+    return { connected: this.connected, browserMs: this.browserMs, browserAge: Number.isFinite(this.browserAt) ? (now - this.browserAt) / 1000 : Infinity,
+      serverNow: Number.isFinite(this.serverTime) ? this.serverTime + (now - this.serverSeen) / 1000 : null };
+  }
+  report(event) {
+    if (!this.connected || this.socket.bufferedAmount > 4096) return;
+    try { this.socket.send(JSON.stringify({ id: ++this.id, diagnostic: event })); } catch {}
   }
   request(action, value) {
     if (!this.connected) return Promise.reject(new Error('控制长连接尚未就绪，请稍后重试'));

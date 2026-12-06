@@ -33,3 +33,31 @@ class EndpointTests(unittest.TestCase):
                 self.assertIsNone(client.receive())
                 with self.assertRaises(ValueError):
                     client.send_control(bytes.fromhex('fe16140000fd'))
+
+    def test_network_metrics_observe_only_existing_heartbeat_and_host_handshake(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(('127.0.0.1', 0))
+            server.settimeout(1)
+            identity, host = Identity('N0TEST', 101), Identity('N0TEST', 0)
+            with NrlEndpoint(server.getsockname(), identity) as client:
+                client.heartbeat()
+                raw, address = server.recvfrom(2048)
+                server.sendto(identity.packet(3), address)
+                client.receive()
+                self.assertIsNotNone(client.network_metrics['nrl'])
+                server.sendto(host.packet(6, bytes.fromhex('fef1fd')), address)
+                client.receive()
+                self.assertIsNone(client.network_metrics['host'])
+                client.send(6, bytes.fromhex('fef0fd'))
+                self.assertEqual(decode_packet(server.recv(2048)).payload, bytes.fromhex('fef0fd'))
+                server.sendto(host.packet(6, bytes.fromhex('fef1fd')), address)
+                client.receive()
+                sample = client.network_metrics['host']
+                self.assertGreaterEqual(sample['ms'], 0)
+                server.sendto(host.packet(6, bytes.fromhex('fef1fd')), address)
+                client.receive()
+                self.assertIs(client.network_metrics['host'], sample)
+                # Metering itself produces no new UDP packets.
+                server.settimeout(.02)
+                with self.assertRaises(TimeoutError):
+                    server.recv(2048)

@@ -728,8 +728,7 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
             snapshot = {**empty_snapshot(), 'network_enabled': False, 'live_available': False}
         else:
             snapshot = dict(self.server.live.snapshot)
-        if self.operator_request:
-            snapshot['recording'] = self.server.recording_indicator()
+        snapshot['recording'] = self.server.recording_indicator()
         if not (self.proxied or self.server.tls or
                 ip_address(self.client_address[0]).is_loopback and urlsplit(self.origin).hostname in ('localhost', '127.0.0.1')):
             snapshot['tx_enabled'] = False

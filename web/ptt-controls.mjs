@@ -9,7 +9,7 @@ export function encodeALaw(sample) {
   return (sign | (segment << 4) | step) ^ 0x55;
 }
 
-export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, onActivity, onStatus, onLocalTransmit, spaceShortcut = false }) {
+export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic, onBlocked, onLevel, onActivity, onStatus, onLocalTransmit, spaceShortcut = false }) {
   let state, gesture, lastStop;
   let statusRevision = 0;
   let monitorRevision = 0;
@@ -17,6 +17,16 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
   let requestingMic = false;
   let closed = false;
   const supported = globalThis.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
+
+  function diagnostic(event, details = {}, current = gesture) {
+    try {
+      onDiagnostic?.({ event, ...details, elapsed_ms: current ? Math.round(performance.now() - current.at) : 0,
+        session: current?.sessionId?.slice(0, 8) || '', control: current?.button?.id || '',
+        online: !!state?.online, host_fresh: !!state?.host_fresh, busy: !!state?.busy,
+        tx: !!state?.tx, tx_confirmed: !!state?.tx_confirmed,
+        mic_state: current?.context?.state || '', end_reason: state?.tx_end_reason || '' });
+    } catch {}
+  }
 
   function radioReady() {
     return state?.page_control?.owned !== false && state?.tx_enabled && state.online && state.power === 'on';
@@ -50,6 +60,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
   }
 
   function showStatus(message, warn) {
+    diagnostic('stage', {phase: message});
     statusRevision++;
     onStatus?.(message, warn);
   }
@@ -61,6 +72,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
   function release(reason = '') {
     const previous = gesture;
     if (!previous) return;
+    diagnostic('release', {reason: reason || 'pointerup'}, previous);
     gesture = null;
     clearTimeout(previous.startupTimer);
     previous.finishSync?.();
@@ -109,6 +121,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
       if (!hasRadioTx()) gesture.waitForTxClear = false;
       if (ownsTx && hasRadioTx() && !gesture.waitForTxClear && !gesture.radioConfirmed) {
         gesture.radioConfirmed = true;
+        onError?.('');
         showStatus('机身已确认 TX');
       }
       if (state?.host_fresh) gesture.finishSync?.();
@@ -133,28 +146,40 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     if (gesture !== current) return;
     const detail = error.name === 'NotAllowedError' ? '请允许浏览器使用麦克风，再按住 PTT' : error.message;
     const message = `${current.pendingStage}失败 [${error.name || 'Error'}]：${detail}`;
+    diagnostic('failure', {reason: message, error: error.name || 'Error'}, current);
     release(message);
-    notify(message);
+    (onError || notify)?.(message);
+  }
+
+  function syncHost(current) {
+    if (gesture !== current || state?.host_fresh) return Promise.resolve();
+    if (!current.sync) {
+      current.sync = new Promise(resolve => {
+        current.finishSync = () => { current.finishSync = null; current.sync = null; resolve(); };
+      });
+      send('ptt-sync', 'display').catch(error => fail(current, error));
+    }
+    return current.sync;
   }
 
   async function press(button) {
     if (gesture || closed || document.hidden) return;
     if (!available()) {
+      diagnostic('blocked', {reason: button.title});
       showStatus(`未发出 · ${button.title}`, true);
       return;
     }
-    const current = { token: crypto.randomUUID().replaceAll('-', ''), button, frames: [] };
+    onError?.('');
+    const current = { token: crypto.randomUUID().replaceAll('-', ''), button, frames: [], at: performance.now() };
     gesture = current;
+    diagnostic('press');
     monitorRevision++;
     onLocalTransmit?.(true);
     current.pendingStage = '正在打开麦克风';
     showStatus(current.pendingStage);
     onActivity?.();
     updateControls();
-    if (!state.host_fresh) {
-      current.sync = new Promise(resolve => { current.finishSync = resolve; });
-      send('ptt-sync', 'display').catch(error => fail(current, error));
-    }
+    if (!state.host_fresh) syncHost(current);
     // Resume during the pointer/key event, before permission or worklet awaits
     // can consume the browser's user activation.
     let resume, moduleReady;
@@ -225,6 +250,7 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
 
   async function sendFrame(current, data) {
     if (gesture !== current) return;
+    if (!current.framesSeen) { current.framesSeen = true; diagnostic('first-mic-frame', {}, current); }
     if (onLevel) {
       current.level = pcmRms(data);
       if (current.ready) onLevel(current.level);
@@ -240,11 +266,13 @@ export function mountPtt({ buttons, send, worklet, notify, onBlocked, onLevel, o
     current.busy = true;
     try {
       if (!current.started) {
-        if (!state.host_fresh) {
+        // Permission/worklet setup may outlive the fresh readback observed at
+        // pointerdown. Recheck when the first actual microphone frame is ready.
+        while (gesture === current && !state?.host_fresh) {
           current.pendingStage = '正在等待机身状态同步';
           showStatus(current.pendingStage);
+          await syncHost(current);
         }
-        await current.sync;
         if (gesture !== current) return;
         if (lastStop && !await lastStop.done && state?.tx) {
           throw new Error('上一轮 PTT 释放尚未确认，请重新按下');
