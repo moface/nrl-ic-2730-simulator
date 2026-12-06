@@ -1,5 +1,6 @@
 """Exercise real authenticated upgrades, isolation and binary PTT with a fake radio."""
 import http.client
+from contextlib import redirect_stdout
 import json
 import select
 import socket
@@ -72,6 +73,40 @@ class SocketTests(unittest.TestCase):
         owner=next(m['connection'] for m in messages if m['type']=='ready')
         a=self.connect(base+'?channel=audio&owner='+owner,cookie);self.assertTrue(any(m['type']=='ready' for m in a.messages()))
         return c,a
+    def test_legacy_console_can_log_chinese_without_closing_control(self):
+        output = bytearray()
+        class Console:
+            def write(self, text):
+                output.extend(text.encode('cp1252'))
+                return len(text)
+            def flush(self):
+                pass
+        with redirect_stdout(Console()):
+            c = self.connect()
+            c.messages()
+            c.send({'id': 901, 'diagnostic': {'event': 'stage', 'phase': '正在准备麦克风'}})
+            c.messages()
+            c.send({'id': 902, 'probe': True})
+            self.assertTrue(any(m['type'] == 'probe' for m in c.messages()))
+        rows = [json.loads(line) for line in output.decode('ascii').splitlines()]
+        self.assertTrue(any(row.get('details', {}).get('phase') == '正在准备麦克风' for row in rows))
+        self.server.live.request.assert_not_called()
+
+    def test_failed_log_output_does_not_close_control(self):
+        class Console:
+            def write(self, text):
+                raise OSError('log pipe unavailable')
+            def flush(self):
+                pass
+        with redirect_stdout(Console()):
+            c = self.connect()
+            c.messages()
+            c.send({'id': 901, 'diagnostic': {'event': 'stage', 'phase': '准备麦克风'}})
+            c.messages()
+            c.send({'id': 902, 'probe': True})
+            self.assertTrue(any(m['type'] == 'probe' for m in c.messages()))
+        self.server.live.request.assert_not_called()
+
     def test_network_probe_is_readonly_rate_limited_and_does_not_touch_radio(self):
         c = self.connect()
         c.messages()

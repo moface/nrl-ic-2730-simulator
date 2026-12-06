@@ -316,7 +316,7 @@ class LiveUdpTests(unittest.TestCase):
         from socket import AF_INET, SOCK_DGRAM, socket
         from time import monotonic, sleep
 
-        from softhead.live_head import LiveHead
+        from softhead.live_head import LiveHead, LEASE
         from softhead.nrl_endpoint import Identity
         from softhead.protocol import decode_packet
 
@@ -396,6 +396,8 @@ class LiveUdpTests(unittest.TestCase):
                     until(lambda: not live.snapshot['busy'])
                 self.assertIsNone(live.request('tx-start', 'one'))
                 self.assertIsNone(live.request('tx-audio', ('one', [bytes([0xd5]) * 100])))
+                # The receive timeout must exceed the actual microphone lease.
+                radio.settimeout(LEASE + 1)
                 received = []
                 while len(received) < 5:
                     packet = decode_packet(radio.recv(2048))

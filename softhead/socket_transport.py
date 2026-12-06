@@ -99,10 +99,15 @@ def serve(handler):
     diagnostics_count = 0
 
     def trace(event, **fields):
-        print(json.dumps({'component': 'browser-transport', 'event': event,
-                          'connection': control.id[:8], 'channel': 'audio' if audio else 'control',
-                          'role': 'operator' if handler.operator_request else 'panel',
-                          **fields}, ensure_ascii=False), flush=True)
+        # Diagnostics must never break control or PTT on legacy consoles or a
+        # closed/full log pipe. JSON escapes keep the output encoding-independent.
+        try:
+            print(json.dumps({'component': 'browser-transport', 'event': event,
+                              'connection': control.id[:8], 'channel': 'audio' if audio else 'control',
+                              'role': 'operator' if handler.operator_request else 'panel',
+                              **fields}, ensure_ascii=True), flush=True)
+        except (OSError, ValueError, TypeError):
+            pass
 
     def drop_stale(token_hash):
         # At most one metadata record per ended press; never record microphone bytes.
