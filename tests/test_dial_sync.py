@@ -119,6 +119,8 @@ class PassiveDialCountTests(unittest.TestCase):
         from softhead.live_head import Ptt, WakeHandshake, empty_snapshot
 
         head = object.__new__(LiveHead)
+        from softhead.live_head import PanelKeyState
+        head.panel_keys = PanelKeyState()
         head.stop_event = Event()
         head.requests = Queue()
         head.audio = SimpleNamespace(publish=lambda frame: None)

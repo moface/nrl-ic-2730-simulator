@@ -243,3 +243,5 @@ body[data-panel-mode="live"] .mic-feedback{display:none}
 .network-status [data-quality="good"]{color:#b8d995}.network-status [data-quality="slow"]{color:#e7bc75}.network-status [data-quality="bad"]{color:#ef8b7f}.network-status [data-quality="unknown"]{color:#7e8984}
 
 .mock-badge.network-status>span+span::before{content:"|";position:absolute;left:-12px;color:#7e8984;font-weight:400}
+
+.ptt-mic-toggle{font:inherit;font-size:11px;line-height:1.3;padding:7px 10px;min-height:30px;border:1px solid #59634e;border-radius:6px;background:#252b26;color:#c7d1be;cursor:pointer}.ptt-mic-toggle[aria-pressed="true"]{background:#394732;color:#dae8c9;border-color:#91a777}.ptt-mic-toggle:disabled{opacity:.5;cursor:default}.ptt-mic-toggle:focus-visible{outline:2px solid #bdd094;outline-offset:2px}

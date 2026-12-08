@@ -106,3 +106,5 @@ html{touch-action:pan-y;overscroll-behavior-y:none}
 .mobile-page .mock-badge.mobile-network-status>span+span::before{left:-8px}
 
 @media(max-width:350px){.mobile-page .mock-badge.mobile-network-status{gap:8px}.mobile-page .mock-badge.mobile-network-status>span{font-size:8px}.mobile-page .mock-badge.mobile-network-status>span+span::before{left:-6px}.mobile-page .mobile-display-actions a.mobile-text-link{font-size:9px}}
+
+.mobile-page #mobilePttSlot .ptt-mic-toggle{display:block;width:100%;min-height:30px;margin:0 0 7px;padding:7px 10px;font-size:11px;border-radius:6px}

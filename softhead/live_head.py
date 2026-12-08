@@ -220,11 +220,21 @@ class WakeHandshake:
         self.last_answer = None
         self.snapshot_at = None
         self.pressed_at = None
+        self.f1_at = None
+        self.release_attempts = 0
+        self.release_retry_at = 0
+        self.release_error = False
         self.released = False
         self.snapshots = 0
         self.boot_seen = False
         self.poll_sent = False
         self.interrupted = False
+
+    @property
+    def needs_release(self):
+        # Downlink F1 makes 260407 HOST inject its own power-pressed snapshot.
+        # This obligation exists before our delayed STARTUP_PANEL is sent.
+        return not self.released and (self.f1_at is not None or self.pressed_at is not None)
 
     @property
     def phase(self):
@@ -241,14 +251,23 @@ class WakeHandshake:
             return
         if self.pressed_at is not None and now - self.pressed_at > .5:
             return
-        send(6, self.ANSWER)
+        if self.f1_at is None:
+            self.f1_at = now
+        try:
+            send(6, self.ANSWER)
+        except OSError:
+            # A failed local write is ambiguous; never abandon a possible press.
+            self.interrupted = True
+            raise
         self.last_answer = now
         self.snapshot_at = now + .031
 
     def tick(self, now, send):
-        if self.interrupted:
-            if self.pressed_at is not None and now - self.pressed_at >= 1.2:
-                self.release(send)
+        if (self.interrupted or now - self.started >= 14 or
+                (self.boot_seen and self.pressed_at is None) or
+                (self.f1_at is not None and self.pressed_at is None and now - self.f1_at >= 1.2)):
+            self.snapshot_at = None
+            self.release(send, now)
             return
         if self.pressed_at is None and self.snapshot_at is None and not self.boot_seen:
             if now - self.started < .55 and now >= self.next_probe:
@@ -260,26 +279,54 @@ class WakeHandshake:
         if self.snapshot_at is not None and now >= self.snapshot_at:
             self.snapshot_at = None
             if not self.released and not self.boot_seen:
-                send(6, self.startup_panel)
-                self.snapshots += 1
                 if self.pressed_at is None:
                     self.pressed_at = now
                     self.next_probe = now + .1
+                try:
+                    send(6, self.startup_panel)
+                except OSError:
+                    self.interrupted = True
+                    raise
+                self.snapshots += 1
         if self.pressed_at is None:
             return
         if not self.released and now - self.pressed_at >= 1.2:
-            self.release(send)
+            self.release(send, now)
         if now >= self.next_probe:
             send(6, self.POLL)
             self.next_probe = now + .1
 
-    def release(self, send):
-        if self.pressed_at is not None and not self.released:
+    def release(self, send, now=None):
+        now = monotonic() if now is None else now
+        if not self.needs_release or self.release_error or now < self.release_retry_at:
+            return
+        self.release_attempts += 1
+        try:
             send(6, self.RELEASE)
-            self.released = True
+        except OSError:
+            self.release_retry_at = now + .07
+            self.release_error = self.release_attempts >= 4
+            raise
+        self.released = True
+        self.snapshot_at = None
+
+    def close(self, send):
+        # Stop owns the worker/socket until cleanup completes. No deferred timer
+        # can send an old power release into a later power/PTT session.
+        for attempt in range(4):
+            if not self.needs_release:
+                break
+            try:
+                send(6, self.RELEASE)
+                self.released = True
+            except OSError:
+                if attempt < 3:
+                    sleep(.07)
 
     def outcome(self, now, on):
-        if on and (self.pressed_at is None or self.released):
+        if self.needs_release:
+            return None
+        if on:
             return 'on'
         if self.pressed_at is None and not self.boot_seen and now - self.started >= 1.2:
             return 'no-handshake'
@@ -560,6 +607,110 @@ class AudioListeners:
                     queue.put_nowait(frame)
 
 
+class PanelRelease(bytes):
+    """A release belongs to one input generation, never a later key press."""
+    def __new__(cls, offset, generation):
+        value = super().__new__(cls, (0xfe, offset, 0, 0xfd))
+        value.offset, value.generation = offset, generation
+        return value
+
+
+class PanelKeyState:
+    RETRY_DELAY = .07
+    MAX_ATTEMPTS = 4
+    ERROR = '面板按键松开未成功发送，请先直接脱网再重新联网；已暂停新的操作'
+
+    def __init__(self):
+        self.generation = 0
+        self.down = {}
+        self.retries = {}
+        self.error = None
+
+    def begin(self):
+        if self.down:
+            raise ValueError(self.error or '面板按键正在松开，请稍候')
+        # Runs on the same worker as tick: no old retry can race a new command.
+        self.generation += 1
+        self.retries.clear()
+
+    def press(self, offset):
+        self.down[offset] = self.generation
+        return PanelRelease(offset, self.generation)
+
+    def release(self, payload, now, send):
+        if (payload.generation != self.generation or
+                self.down.get(payload.offset) != payload.generation):
+            return
+        self._attempt(payload, now, send, 1)
+
+    def _attempt(self, payload, now, send, attempt):
+        try:
+            send(6, bytes(payload))
+        except OSError:
+            if attempt < self.MAX_ATTEMPTS:
+                self.retries[payload.offset] = (now + self.RETRY_DELAY, payload, attempt + 1, False)
+            else:
+                self.retries.pop(payload.offset, None)
+                self.error = self.ERROR
+            return
+        self.down.pop(payload.offset, None)
+        self.error = None
+        # One extra release after a successful local write. A new operation
+        # cancels this optional copy before sending any new press/knob/PTT.
+        self.retries[payload.offset] = (now + self.RETRY_DELAY, payload, 0, True)
+
+    def tick(self, now, send):
+        for offset, (due, payload, attempt, optional) in list(self.retries.items()):
+            if payload.generation != self.generation:
+                self.retries.pop(offset, None)
+            elif now >= due:
+                self.retries.pop(offset, None)
+                if optional:
+                    try:
+                        send(6, bytes(payload))
+                    except OSError:
+                        pass
+                elif self.down.get(offset) == payload.generation:
+                    self._attempt(payload, now, send, attempt)
+
+    def send_sync(self, kind, payload, now, send):
+        # Calibration also uses ordinary MAIN keys. Track those presses without
+        # changing its existing frame cadence or replaying any calibration step.
+        if kind == 6 and len(payload) == 4 and payload[0] == 0xfe and payload[1] in (0x0e, 0x0f):
+            if payload[2] == 0:
+                self.release(PanelRelease(payload[1], self.generation), now, send)
+                return
+            self.begin()
+            release = self.press(payload[1])
+            try:
+                send(kind, payload)
+            except OSError:
+                self.release(release, now, send)
+                raise
+        else:
+            self.begin()
+            send(kind, payload)
+
+    def close(self, send):
+        # Only release keys this bridge still owns; do not blank both groups
+        # unconditionally or replay presses/normal commands during shutdown.
+        targets = dict(self.down)
+        for _, payload, _, optional in self.retries.values():
+            if optional and payload.generation == self.generation:
+                targets[payload.offset] = payload.generation
+        self.retries.clear()
+        for offset, generation in targets.items():
+            payload = PanelRelease(offset, generation)
+            for attempt in range(self.MAX_ATTEMPTS):
+                try:
+                    send(6, bytes(payload))
+                    self.down.pop(offset, None)
+                    break
+                except OSError:
+                    if attempt + 1 < self.MAX_ATTEMPTS:
+                        sleep(self.RETRY_DELAY)
+
+
 class LiveHead:
     def __init__(self, address, allow_tx=False, *, identity, host_ssid, tx_limit=TX_LIMIT, recorder=None):
         self.address = address
@@ -568,6 +719,7 @@ class LiveHead:
         self.tx_limit = tx_limit
         self.recorder = recorder
         self.allow_tx = allow_tx
+        self.panel_keys = PanelKeyState()
         self.requests = Queue(maxsize=16)
         self.audio = AudioListeners()
         self.tx_audio = AudioListeners()
@@ -614,10 +766,13 @@ class LiveHead:
             finally:
                 try:
                     if self.wake is not None:
-                        self.wake.release(endpoint.send)
+                        self.wake.close(endpoint.send)
                 except OSError:
                     pass
-                ptt.close()
+                try:
+                    self.panel_keys.close(endpoint.send)
+                finally:
+                    ptt.close()
                 if self.dial_sync is not None:
                     self.dial_sync.cancel()
                 if self.recorder:
@@ -641,6 +796,7 @@ class LiveHead:
                                   (not ptt.confirmed and now - last_host >= HOST_FRESH_TIMEOUT)):
                     ptt.stop(ptt.owner, now, 'nrl-offline' if not endpoint.online else 'host-feedback-timeout')
                 ptt.tick(now)
+                self.panel_keys.tick(now, endpoint.send)
                 if now >= next_beat:
                     next_beat = now + 2
                     endpoint.heartbeat(4 if ptt.owner else 0)
@@ -651,7 +807,7 @@ class LiveHead:
                         cells = [None] * 32
                         last_complete_display = last_display = last_host = 0
                         was_on = False
-                elif (not scheduled and not pending_power and self.wake is None and self.dial_sync is None
+                elif (not scheduled and not self.panel_keys.down and not pending_power and self.wake is None and self.dial_sync is None
                       and not ptt.owner and not ptt.releases):
                     if power_query.tick(now, endpoint.send):
                         self._last_status_sync = now
@@ -668,7 +824,10 @@ class LiveHead:
                     endpoint.send(6, WakeHandshake.POLL, 4)
                 if scheduled and scheduled[0][0] <= now:
                     _, payload = scheduled.popleft()
-                    endpoint.send(6, payload)
+                    if isinstance(payload, PanelRelease):
+                        self.panel_keys.release(payload, now, endpoint.send)
+                    else:
+                        endpoint.send(6, payload)
                 if self.wake is not None:
                     if not endpoint.online:
                         self.wake.interrupted = True
@@ -731,7 +890,7 @@ class LiveHead:
             if self.wake is not None:
                 wake_result = self.wake.outcome(now, power == 'on')
                 if wake_result is not None:
-                    if self.wake.pressed_at is None or self.wake.released:
+                    if not self.wake.needs_release:
                         if wake_result == 'on' and self.wake.pressed_at is not None and not self.wake.interrupted:
                             self.dial_counts = [0, 0]
                             self.volume_targets.update({name: self.wake.levels[name] for name in VOLUME_FIELDS})
@@ -745,7 +904,7 @@ class LiveHead:
                 cells[0x1f] = None
                 self.dial_sync_result = None
             if self.dial_sync is not None:
-                self.dial_sync.tick(now, endpoint.send, endpoint.online, host_fresh and power == 'on',
+                self.dial_sync.tick(now, lambda kind, payload: self.panel_keys.send_sync(kind, payload, now, endpoint.send), endpoint.online, host_fresh and power == 'on',
                                     bool(ptt.owner) or any(cells[i] is not None and cells[i] & 64 for i in (14, 28)))
                 if self.dial_sync.done:
                     self.dial_sync_result = self.dial_sync.error or 'ok'
@@ -780,7 +939,10 @@ class LiveHead:
                              'wake_phase': self.wake.phase if self.wake else None, 'wake_result': self.wake_result,
                              'dial_sync_phase': (self.dial_sync.phase if self.dial_sync and power == 'on' else
                                  '等待调谐计数确认' if power == 'on' and power_query.dial_pending else None), 'dial_sync_result': self.dial_sync_result,
-                             'busy': bool(scheduled or pending_power or self.wake or self.dial_sync), 'tx': bool(ptt.owner),
+                             'key_release_error': self.panel_keys.error or (
+                                 '电源按键松开未成功发送，请先直接脱网再重新联网；已暂停新的操作'
+                                 if self.wake and self.wake.release_error else None),
+                             'busy': bool(scheduled or pending_power or self.wake or self.dial_sync or self.panel_keys.down), 'tx': bool(ptt.owner),
                              'host_fresh': host_fresh, 'readback_stale': readback_stale, 'power_query': power_query.phase, 'tx_confirmed': bool(ptt.owner and ptt.confirmed), 'tx_enabled': self.allow_tx,
                              'power_confirmed': power_query.phase == 'confirmed', 'power_query_attempts': power_query.attempts,
                              'power_query_retry_in': max(0, round(power_query.retry_at - now, 1)) if power_query.phase == 'timeout' else None,
@@ -817,6 +979,8 @@ class LiveHead:
                 reply.put_nowait(str(error))
 
     def act(self, action, value, now, endpoint, ptt, scheduled, power, host_fresh):
+        if not hasattr(self, 'panel_keys'):
+            self.panel_keys = PanelKeyState()
         if action == 'tx-stop':
             ptt.stop(value, now)
             return
@@ -850,8 +1014,12 @@ class LiveHead:
                     self._last_status_sync = now
                     return True
             return
+        if self.panel_keys.down:
+            raise ValueError(self.panel_keys.error or '面板按键正在松开，请稍候')
         if scheduled or ptt.owner or (ptt.releases and action != 'tx-start'):
             raise ValueError('机头正在处理上一条操作')
+        if action in ('key', 'key-hold', 'dial', 'mic', 'step', 'volume', 'power', 'power-on-levels', 'tx-start') or action in PANEL_LEVELS:
+            self.panel_keys.begin()
         if action == 'tx-start':
             if not self.allow_tx or power != 'on' or not host_fresh:
                 raise ValueError('实机发射未启用或机身状态未同步')
@@ -861,9 +1029,14 @@ class LiveHead:
             return
         if action in ('key', 'key-hold') and value in KEYS and power == 'on':
             offset, mask = KEYS[value]
-            endpoint.send_control(bytes((0xfe, offset, mask, 0xfd)))
+            release = self.panel_keys.press(offset)
+            try:
+                endpoint.send_control(bytes((0xfe, offset, mask, 0xfd)))
+            except OSError:
+                scheduled.append((now, release))
+                raise
             duration = 1.2 if action == 'key-hold' else .18
-            scheduled.append((now + duration, bytes((0xfe, offset, 0, 0xfd))))
+            scheduled.append((now + duration, release))
         elif action == 'dial' and value in DIAL_STEPS and power == 'on':
             if self.dial_counts is None:
                 if getattr(self, 'snapshot', {}).get('dial_sync_phase'):

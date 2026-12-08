@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, Future
 import socket
 import time
 import unittest
@@ -80,8 +80,9 @@ class NetworkRetryTests(unittest.TestCase):
         old = [(socket.AF_INET, socket.SOCK_DGRAM, 17, '', ('192.0.2.1', 60050))]
         new = [(socket.AF_INET, socket.SOCK_DGRAM, 17, '', ('192.0.2.2', 60050))]
         connection = Mock()
+        completed = Future(); completed.set_result(new)
         with patch('softhead.nrl_endpoint.socket.socket', return_value=connection):
-            with patch('softhead.nrl_endpoint.DNS_CACHE.resolve', side_effect=[old, new]):
+            with patch('softhead.nrl_endpoint.DNS_CACHE.resolve', return_value=old), patch('softhead.nrl_endpoint.DNS_CACHE.resolve_async', return_value=completed):
                 with patch('softhead.nrl_endpoint.DNS_CACHE.invalidate') as refresh:
                     with patch('softhead.nrl_endpoint.time.monotonic', return_value=0):
                         endpoint = NrlEndpoint(('nrl.example.org', 60050), Identity('N0TEST', 1))

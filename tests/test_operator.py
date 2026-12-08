@@ -70,7 +70,7 @@ class OperatorApiTests(unittest.TestCase):
 
     def test_allowed_state_assets_and_ptt_without_full_panel_permissions(self):
         cookie=self.login()
-        for f in ['operator.html','operator.css','operator.mjs','operator-display.mjs','lcd-render.mjs','head-protocol.mjs','receive-audio.mjs','ptt-controls.mjs','mic-worklet.js']:
+        for f in ['operator.html','operator.css','operator.mjs','operator-display.mjs','lcd-render.mjs','head-protocol.mjs','receive-audio.mjs','ptt-controls.mjs','mic-worklet.js','playback-worklet.js']:
             path='/softhead/operator.html' if f=='operator.html' else '/softhead/operator/'+f
             self.assertEqual(self.request(path,cookie=cookie)[0],200,f)
         status,_,data=self.request('/softhead/operator/live/state',cookie=cookie)

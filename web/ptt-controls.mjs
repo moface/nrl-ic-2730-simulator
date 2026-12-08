@@ -17,6 +17,92 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
   let requestingMic = false;
   let closed = false;
   const supported = globalThis.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
+  let microphone = null, preparing = null, micGeneration = 0;
+  const micButton = typeof document.createElement === 'function' && buttons[0]?.before ? document.createElement('button') : null;
+  if (micButton) {
+    micButton.type = 'button'; micButton.className = 'ptt-mic-toggle';
+    buttons[0].before(micButton);
+    micButton.addEventListener('click', () => {
+      if (microphone?.ready) { stopMicrophone('麦克风已关闭'); return; }
+      prepareMicrophone().catch(error => {
+        if (error.name !== 'AbortError') (onError || notify)?.(`麦克风准备失败：${error.message}`);
+      });
+    });
+  }
+
+  function stopMicrophone(reason = '', cancelPress = true) {
+    const previous = microphone;
+    microphone = preparing = null; micGeneration++; requestingMic = false;
+    if (cancelPress) release(reason);
+    if (previous) {
+      previous.node && (previous.node.port.onmessage = null);
+      previous.node?.disconnect?.(); previous.source?.disconnect?.();
+      previous.stream?.getTracks().forEach(track => track.stop());
+      const restore = () => previous.releaseAudioSession?.();
+      if (previous.context?.state !== 'closed') previous.context?.close().then(restore, restore);
+      else restore();
+    }
+    updateControls();
+  }
+
+  function prepareMicrophone() {
+    if (microphone?.ready && microphone.context.state !== 'closed') {
+      const resource = microphone;
+      return resource.context.resume().then(() => {
+        if (resource !== microphone) throw new DOMException('麦克风已停止', 'AbortError');
+        return resource;
+      });
+    }
+    if (preparing) return preparing;
+    const generation = ++micGeneration;
+    const resource = {};
+    microphone = resource; requestingMic = true;
+    const promise = (async () => {
+      try {
+        // Create/resume synchronously in the user's gesture, retaining this
+        // capture graph between presses. Idle samples never leave the worklet.
+        resource.releaseAudioSession = claimAudioSession('microphone');
+        resource.context = new AudioContext({ sampleRate: 8000, latencyHint: 'interactive' });
+        if (resource.context.sampleRate !== 8000) throw new Error('浏览器未提供 8 kHz 麦克风采样');
+        const resumed = resource.context.resume();
+        const module = resource.context.audioWorklet.addModule(worklet);
+        const opened = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false }).then(stream => {
+          if (generation !== micGeneration || closed) {
+            stream.getTracks().forEach(track => track.stop());
+            throw new DOMException('麦克风准备已取消', 'AbortError');
+          }
+          resource.stream = stream; return stream;
+        });
+        await Promise.all([resumed, module, opened]);
+        if (generation !== micGeneration || closed) throw new DOMException('麦克风准备已取消', 'AbortError');
+        const node = resource.node = new AudioWorkletNode(resource.context, 'mic-frames');
+        const silent = resource.context.createGain(); silent.gain.value = 0;
+        node.connect(silent).connect(resource.context.destination);
+        resource.source = resource.context.createMediaStreamSource(resource.stream);
+        resource.source.connect(node);
+        node.port.onmessage = ({ data }) => {
+          const current = gesture;
+          if (current && resource === microphone && data.session === current.token) sendFrame(current, data.samples);
+        };
+        resource.stream.getAudioTracks()[0].addEventListener('ended', () => {
+          if (microphone === resource) stopMicrophone('麦克风设备已断开');
+        }, { once: true });
+        resource.ready = true;
+        return resource;
+      } catch (error) {
+        if (generation === micGeneration) stopMicrophone('', false);
+        throw error;
+      } finally {
+        if (generation === micGeneration) { preparing = null; requestingMic = false; updateControls(); }
+      }
+    })();
+    preparing = promise;
+    promise.then(() => { if (preparing === promise) preparing = null; },
+      () => { if (preparing === promise) preparing = null; });
+    updateControls();
+    return promise;
+  }
+
 
   function diagnostic(event, details = {}, current = gesture) {
     try {
@@ -37,6 +123,12 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
   }
 
   function updateControls() {
+    if (micButton) {
+      micButton.textContent = requestingMic ? '正在准备麦克风…' : microphone?.ready ? '麦克风已就绪' : '启用麦克风';
+      micButton.setAttribute('aria-pressed', String(!!microphone?.ready));
+      micButton.disabled = !!gesture || requestingMic || !supported || !radioReady();
+      micButton.title = microphone?.ready ? '本页麦克风保持开启，待机不上传；点击关闭' : '预先启用麦克风，减少 PTT 等待';
+    }
     for (const button of buttons) {
       const held = gesture?.button === button;
       const blocked = !gesture && !available();
@@ -49,7 +141,7 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
         state.power === 'off' ? '机身已关机，请先开机' :
         (!radioReady() || !state.host_fresh) ? '正在等待机身回传。若持续无法恢复，请检查机身盒子是否在线' :
         !gesture && !available() ? '机身正在处理上一条操作，请稍等，再重新按下 PTT' :
-        '按住启用麦克风并发射，松手停止';
+        '按住发射，松手停止上传；麦克风保持就绪';
       button.setAttribute('aria-pressed', String(held));
       button.classList.toggle('pressed', held);
     }
@@ -99,15 +191,11 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
       }
     }
     onActivity?.();
-    if (previous.node) previous.node.port.onmessage = null;
-    previous.stream?.getTracks().forEach(track => track.stop());
-    const restorePlayback = () => previous.releaseAudioSession?.();
+    microphone?.node?.port.postMessage?.({ active: false, session: previous.token });
+    if (microphone && !microphone.ready) stopMicrophone('', false);
     const revision = monitorRevision;
-    const micStopped = previous.context && previous.context.state !== 'closed'
-      ? previous.context.close().then(restorePlayback, restorePlayback)
-      : Promise.resolve(restorePlayback());
     const pttStopped = previous.started ? lastStop.done : Promise.resolve();
-    Promise.all([micStopped, pttStopped]).then(() => {
+    pttStopped.then(() => {
       if (!gesture && revision === monitorRevision) onLocalTransmit?.(false);
     });
     updateControls();
@@ -139,6 +227,7 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
           !radioReady() ? '机身已关机或当前配置禁止发射' : '机身正在处理其他操作'));
       }
     }
+    if (!state?.online || !state.tx_enabled || state.power === 'off') stopMicrophone('连接或机身状态已变化');
     updateControls();
   }
 
@@ -175,77 +264,24 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
     diagnostic('press');
     monitorRevision++;
     onLocalTransmit?.(true);
-    current.pendingStage = '正在打开麦克风';
+    current.pendingStage = microphone?.ready ? '正在准备发射' : '正在打开麦克风';
     showStatus(current.pendingStage);
-    onActivity?.();
-    updateControls();
+    onActivity?.(); updateControls();
     if (!state.host_fresh) syncHost(current);
-    // Resume during the pointer/key event, before permission or worklet awaits
-    // can consume the browser's user activation.
-    let resume, moduleReady;
-    try {
-      current.releaseAudioSession = claimAudioSession('microphone');
-      const context = new AudioContext({ sampleRate: 8000, latencyHint: 'interactive' });
-      current.context = context;
-      if (context.sampleRate !== 8000) throw new Error('浏览器未提供 8 kHz 麦克风采样');
-      resume = context.resume();
-      resume.catch(error => { current.pendingStage = '正在启动麦克风音频会话'; fail(current, error); });
-      moduleReady = context.audioWorklet.addModule(worklet);
-      moduleReady.catch(error => { current.pendingStage = '正在加载麦克风处理模块'; fail(current, error); });
-    } catch (error) {
-      fail(current, error);
-      return;
-    }
-    requestingMic = true;
     current.startupTimer = setTimeout(() => {
       fail(current, new Error(`PTT 准备超时 · ${current.pendingStage}`));
     }, 5000);
     try {
-      const sessionId = crypto.subtle.digest('SHA-256', new TextEncoder().encode(current.token))
-        .then(hash => { current.sessionId = Array.from(new Uint8Array(hash), byte =>
-          byte.toString(16).padStart(2, '0')).join(''); });
-      sessionId.catch(error => fail(current, error));
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
-      if (gesture !== current) {
-        stream.getTracks().forEach(track => track.stop());
-        refreshAudioSession();
-        return;
-      }
-      current.stream = stream;
-      current.pendingStage = '正在初始化麦克风处理';
-      showStatus(current.pendingStage);
+      const sessionId = crypto.subtle.digest('SHA-256', new TextEncoder().encode(current.token)).then(hash => {
+        current.sessionId = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+      });
+      const mic = await prepareMicrophone();
       await sessionId;
       if (gesture !== current) return;
-      stream.getAudioTracks()[0].addEventListener('ended', () => {
-        if (gesture === current) release();
-      }, { once: true });
-    } catch (error) {
-      fail(current, error);
-      return;
-    } finally {
-      requestingMic = false;
-      updateControls();
-    }
-
-    try {
-      const context = current.context;
-      await moduleReady;
-      if (gesture !== current) return;
-      current.pendingStage = '正在创建麦克风处理节点';
-      const node = new AudioWorkletNode(context, 'mic-frames');
-      current.node = node;
-      const silent = context.createGain();
-      silent.gain.value = 0;
-      node.connect(silent).connect(context.destination);
-      current.pendingStage = '正在连接麦克风输入';
-      context.createMediaStreamSource(current.stream).connect(node);
-      current.pendingStage = '正在等待麦克风首帧';
-      showStatus(current.pendingStage);
-      node.port.onmessage = event => sendFrame(current, event.data);
-      await resume;
-    } catch (error) {
-      fail(current, error);
-    }
+      current.context = mic.context;
+      current.pendingStage = '正在等待麦克风首帧'; showStatus(current.pendingStage);
+      mic.node.port.postMessage({ active: true, session: current.token });
+    } catch (error) { fail(current, error); }
   }
 
   async function sendFrame(current, data) {
@@ -331,7 +367,7 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
       const playbackVolume = target.closest('input[type="range"][data-playback-volume]');
       if (!playbackVolume && target.closest('input, select, textarea, a, [contenteditable], dialog')) return;
       const focusedButton = target.closest('button');
-      const panelButton = focusedButton?.matches('[data-action], [data-mic], .audio-mute, [data-playback-gain], [data-playback-denoise]');
+      const panelButton = focusedButton?.matches('[data-action], [data-mic], .audio-mute, .ptt-mic-toggle, [data-playback-gain], [data-playback-denoise]');
       if (focusedButton && !panelButton && !buttons.includes(focusedButton)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -355,11 +391,11 @@ export function mountPtt({ buttons, send, worklet, notify, onError, onDiagnostic
     if ([' ', 'Enter', 'Escape'].includes(event.key)) release();
   });
   window.addEventListener('blur', () => release('页面失焦'));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) release('页面进入后台'); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopMicrophone('页面进入后台'); });
   window.addEventListener('pagehide', () => {
     closed = true;
-    release();
+    stopMicrophone('页面已关闭');
   }, { once: true });
   updateControls();
-  return { setState };
+  return { setState, prepareMicrophone, stopMicrophone };
 }

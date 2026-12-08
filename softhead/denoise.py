@@ -36,21 +36,52 @@ class SpeexDenoise:
             raise OSError('SpeexDSP initialization failed')
         self.pending = bytearray()
         self.output = bytearray()
+        self.received = self.delivered = 0
+        # Speex preprocessing has one frame of overlap latency (160 samples).
+        # Trim its initial padding and drain the overlap at each burst end.
+        self.discard = 160
         for request, value in ((0, 1), (2, 0), (18, suppression)):
             if self.lib.speex_preprocess_ctl(self.state, request, byref(c_int(value))):
                 self.close()
                 raise OSError('SpeexDSP configuration failed')
 
     def push(self, frame):
+        self.received += len(frame)
         self.pending.extend(frame)
-        if len(self.pending) >= 160:
-            samples = (c_int16 * 160)(*(ALAW[code] for code in self.pending[:160]))
+        while len(self.pending) >= 160:
+            self._process(self.pending[:160])
             del self.pending[:160]
-            self.lib.speex_preprocess_run(self.state, samples)
-            self.output.extend(map(encode, samples))
-        while len(self.output) >= 100:
+        yield from self._take()
+
+    def _process(self, frame):
+        samples = (c_int16 * 160)(*(ALAW[code] for code in frame))
+        self.lib.speex_preprocess_run(self.state, samples)
+        result = bytes(map(encode, samples))
+        if self.discard:
+            result = result[self.discard:]
+            self.discard = 0
+        self.output.extend(result)
+
+    def _take(self):
+        while len(self.output) >= 100 and self.delivered + 100 <= self.received:
+            self.delivered += 100
             yield bytes(self.output[:100])
             del self.output[:100]
+
+    def flush(self):
+        if not self.received:
+            return
+        # Pad processing frames, never the valid output duration. Two frames
+        # drain the partial input and Speex overlap, leaving silence internally.
+        self._process(self.pending + bytes([0xd5]) * (160 - len(self.pending)))
+        self._process(bytes([0xd5]) * 160)
+        yield from self._take()
+        if self.delivered != self.received:
+            raise ValueError('Incomplete denoise audio burst')
+        self.pending.clear()
+        self.output.clear()
+        self.received = self.delivered = 0
+        self.discard = 160
 
     def close(self):
         self.lib.speex_preprocess_state_destroy(self.state)

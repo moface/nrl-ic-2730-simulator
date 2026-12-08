@@ -5,12 +5,12 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from softhead.live_head import LiveHead, Ptt, WakeHandshake, empty_snapshot
+from softhead.live_head import PanelKeyState, LiveHead, Ptt, WakeHandshake, empty_snapshot
 
 
 class IdleReadbackTests(unittest.TestCase):
     def simulate(self, initially_off=False, blank_at=None, disconnect_at=None):
-        head = object.__new__(LiveHead)
+        head = object.__new__(LiveHead); head.panel_keys = PanelKeyState()
         head.stop_event, head.requests, head.audio = Event(), Queue(), Mock()
         head.volume_targets, head.sql_targets = {}, {}
         head.dial_counts, head.dial_sync, head.dial_sync_result = [0, 0], None, None

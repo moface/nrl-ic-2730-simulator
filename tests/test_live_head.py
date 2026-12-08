@@ -54,7 +54,9 @@ class PanelCommandTests(unittest.TestCase):
     def test_paired_short_and_long_key_release(self):
         self.action('key', 'left-main')
         self.endpoint.send_control.assert_called_with(bytes.fromhex('fe0f40fd'))
-        self.assertEqual(self.scheduled.popleft(), (10.18, bytes.fromhex('fe0f00fd')))
+        due, release = self.scheduled.popleft()
+        self.assertEqual((due, release), (10.18, bytes.fromhex('fe0f00fd')))
+        self.head.panel_keys.release(release, due, self.endpoint.send)
         self.action('key-hold', 'right-mr')
         self.endpoint.send_control.assert_called_with(bytes.fromhex('fe0f04fd'))
         self.assertEqual(self.scheduled.popleft(), (11.2, bytes.fromhex('fe0f00fd')))

@@ -1,10 +1,7 @@
 import { transportOwner } from './live-transport.mjs';
 const SAMPLE_RATE = 8000;
 const FRAME_BYTES = 100;
-const START_BUFFER = 0.075;
-const MAX_BUFFER = 0.25;
 const DEFAULT_PLAYBACK_GAIN = 10;
-const OUTPUT_HOLD_SECONDS = 1;
 
 // iOS treats a default Web Audio context as ambient audio, which obeys the
 // ringer switch. Declare media playback, while keeping microphone use compatible.
@@ -96,89 +93,48 @@ export class AudioRecords {
   }
 }
 
+const playbackModules = new WeakMap();
 export class Playout {
-  #sources = new Set();
-  #next = 0;
-  #warmSource = null;
-  #warmTimer = null;
-  #warmUntil = 0;
-
+  #node = null;
+  #pending = [];
   constructor(context, { boostGain = DEFAULT_PLAYBACK_GAIN, compress = true, destination = context.destination } = {}) {
     this.context = context;
-    const boost = context.createGain();
-    boost.gain.value = boostGain;
+    const boost = context.createGain(); boost.gain.value = boostGain;
     const compressor = context.createDynamicsCompressor();
-    compressor.threshold.value = -10;
-    compressor.knee.value = 6;
-    compressor.ratio.value = 12;
-    compressor.attack.value = 0.003;
-    compressor.release.value = 0.12;
-    this.input = boost;
-    this.gain = context.createGain();
+    compressor.threshold.value = -10; compressor.knee.value = 6; compressor.ratio.value = 12;
+    compressor.attack.value = 0.003; compressor.release.value = 0.12;
+    this.input = boost; this.gain = context.createGain();
     if (compress) { boost.connect(compressor); compressor.connect(this.gain); }
     else boost.connect(this.gain);
     this.gain.connect(destination);
-  }
-
-  keepWarm(seconds = OUTPUT_HOLD_SECONDS) {
-    if (!this.#warmSource) {
-      const source = this.context.createBufferSource();
-      // Digital silence holds the output route open; it never fabricates a beep.
-      source.buffer = this.context.createBuffer(1, 800, SAMPLE_RATE);
-      source.loop = true;
-      source.connect(this.input);
-      source.start();
-      this.#warmSource = source;
+    let module = playbackModules.get(context);
+    if (!module) {
+      module = context.audioWorklet.addModule(new URL('playback-worklet.js', import.meta.url));
+      playbackModules.set(context, module);
+      module.catch(() => playbackModules.delete(context));
     }
-    this.#warmUntil = Math.max(this.#warmUntil, performance.now() + seconds * 1000);
-    clearTimeout(this.#warmTimer);
-    this.#warmTimer = setTimeout(() => this.#stopWarm(), Math.max(0, this.#warmUntil - performance.now()));
+    this.ready = module.then(() => {
+      if (context.state === 'closed') return;
+      if (context.sampleRate !== SAMPLE_RATE) throw new Error('连续播放器需要 8 kHz 音频上下文');
+      this.#node = new AudioWorkletNode(context, 'nrl-playback', { numberOfInputs: 0, outputChannelCount: [1] });
+      this.#node.connect(this.input);
+      for (const pcm of this.#pending) this.#send(pcm);
+      this.#pending = [];
+    });
+    this.ready.catch(() => {}); // Callers await readiness before opening a stream.
   }
-
-  #stopWarm() {
-    clearTimeout(this.#warmTimer);
-    this.#warmTimer = null;
-    const source = this.#warmSource;
-    this.#warmSource = null;
-    this.#warmUntil = 0;
-    if (source) {
-      source.stop();
-      source.disconnect();
-    }
-  }
-
-  reset() {
-    this.#stopWarm();
-    for (const source of this.#sources) source.stop();
-    this.#sources.clear();
-    this.#next = 0;
-  }
-
+  #send(pcm) { this.#node.port.postMessage({ pcm }, [pcm.buffer]); }
+  keepWarm() {} // The continuous worklet outputs digital silence while idle.
+  reset() { this.#pending = []; this.#node?.port.postMessage({ reset: true }); }
   push(payload, measureLevel) {
-    const now = this.context.currentTime;
-    if (this.#next - now > MAX_BUFFER) this.reset();
-    if (this.#next < now + 0.005) this.#next = now + START_BUFFER;
     const pcm = decodeALaw(payload);
-    const buffer = this.context.createBuffer(1, pcm.length, SAMPLE_RATE);
-    const samples = buffer.getChannelData(0);
-    let energy = 0;
-    for (let i = 0; i < pcm.length; i++) {
-      const sample = pcm[i] / 32768;
-      samples[i] = sample;
-      if (measureLevel) energy += samples[i] * samples[i];
+    const level = measureLevel ? Math.min(1, pcmRms(pcm) * this.input.gain.value) * this.gain.gain.value : undefined;
+    if (this.#node) this.#send(pcm);
+    else {
+      if (this.#pending.length >= 20) this.#pending = [];
+      this.#pending.push(pcm);
     }
-    const source = this.context.createBufferSource();
-    source.buffer = buffer;
-    source.connect(this.input);
-    source.onended = () => {
-      this.#sources.delete(source);
-      source.disconnect();
-    };
-    this.#sources.add(source);
-    source.start(this.#next);
-    this.#next += buffer.duration;
-    this.keepWarm(OUTPUT_HOLD_SECONDS + Math.max(0, this.#next - this.context.currentTime));
-    if (measureLevel) return Math.min(1, Math.sqrt(energy / samples.length) * this.input.gain.value) * this.gain.gain.value;
+    return level;
   }
 }
 
@@ -207,7 +163,7 @@ export class PlaybackBus {
   ensure() {
     if ((!this.context || this.context.state === 'closed') && !this.mayStart()) return null;
     if (!this.context || this.context.state === 'closed') {
-      this.context = new AudioContext({ latencyHint: 'interactive' });
+      this.context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
       this.context.addEventListener?.('statechange', () => this.onState?.());
       this.input = this.context.createGain();
       this.analyser = this.context.createAnalyser();
@@ -505,6 +461,7 @@ export function mountReceiveAudio(parent, endpoint = 'audio', { compact = false,
       streamConnected = false;
       receivedAudio = false;
       resumePlayback();
+      await playout.ready;
       renderPlayback();
       if (current.signal.aborted) return;
       const response = await fetch(denoise ? endpoint + `?denoise=speex&suppression=${suppression}` : endpoint, {
@@ -634,7 +591,7 @@ export function mountTransmitMonitor(parent, audioEndpoint, initialReady = false
     if (!releaseSession) releaseSession = claimAudioSession('playback');
     onChange?.();
     const resumed = context.state === 'running' ? Promise.resolve() : context.resume();
-    return resumed.then(() => onChange?.());
+    return Promise.all([resumed, playout.ready]).then(() => onChange?.());
   }
   function reconnect() {
     if (retry !== undefined || closed) return;

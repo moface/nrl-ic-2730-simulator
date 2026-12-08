@@ -4,7 +4,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from softhead.live_head import ConnectionPowerQuery, LiveHead, Ptt, WakeHandshake, empty_snapshot
+from softhead.live_head import PanelKeyState, ConnectionPowerQuery, LiveHead, Ptt, WakeHandshake, empty_snapshot
 
 
 class StatusQueryTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class StatusQueryTests(unittest.TestCase):
         q.reset(); self.assertIsNone(q.confirmed_power)
 
     def test_page_refreshes_are_coalesced_without_touching_encoder_counts(self):
-        head = object.__new__(LiveHead); head.wake = head.dial_sync = None
+        head = object.__new__(LiveHead); head.panel_keys = PanelKeyState(); head.wake = head.dial_sync = None
         head.dial_counts = [17, 39]
         endpoint = Mock(online=True); ptt = Ptt(endpoint.send)
         from collections import deque
@@ -39,7 +39,7 @@ class StatusQueryTests(unittest.TestCase):
 
 class StatusRecoveryLoopTests(unittest.TestCase):
     def test_quiet_offline_reconnect_and_incomplete_patch_never_fake_confirmation(self):
-        head = object.__new__(LiveHead)
+        head = object.__new__(LiveHead); head.panel_keys = PanelKeyState()
         head.stop_event, head.requests, head.audio = Event(), Queue(), Mock()
         head.volume_targets, head.sql_targets = {}, {}
         head.dial_counts, head.dial_sync, head.dial_sync_result = [17, 39], None, None

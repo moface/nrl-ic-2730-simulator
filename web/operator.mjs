@@ -42,6 +42,8 @@ const transmit = mountPtt({
   },
   onActivity() { if (state?.network_enabled) send('activity', 'web').catch(() => {}); },
 });
+// Keep microphone readiness beside the shared transmit status.
+$('.transmit-heading > span:first-child').replaceWith($('.ptt-mic-toggle'));
 function render() {
   renderNetworkStatus($('#operatorNetwork'), state, transport.networkTiming());
   const status = machineStatus(state);

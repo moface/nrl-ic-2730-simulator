@@ -33,7 +33,7 @@ DIST = ROOT / 'web'
 SESSION_COOKIE = 'softhead_session'
 OPERATOR_COOKIE = 'softhead_operator_session'
 OPERATOR_ASSETS = {'operator.html', 'operator.css', 'operator.mjs', 'lcd-render.mjs',
-                   'operator-display.mjs', 'head-protocol.mjs', 'receive-audio.mjs', 'ptt-controls.mjs', 'mic-worklet.js', 'live-transport.mjs'}
+                   'operator-display.mjs', 'head-protocol.mjs', 'receive-audio.mjs', 'ptt-controls.mjs', 'mic-worklet.js', 'playback-worklet.js', 'live-transport.mjs'}
 OPERATOR_ACTIONS = {'activity', 'ptt-sync', 'tx-start', 'tx-stop', 'tx-audio'}
 SESSION_SECONDS = 12 * 60 * 60
 
@@ -386,22 +386,14 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return path
 
     def login_destination(self):
-        url = urlsplit(self.path)
         if self.operator_request and self.route in ('/mock/operator.html', '/operator.html'):
             return '/softhead/operator.html'
-        if self.route in ('/mock/', '/mock/index.html'):
-            query = parse_qs(url.query)
-            if query.get('mode') == ['live']:
-                return '/softhead/?mode=live'
-            if query.get('protocol') == ['1']:
-                return '/softhead/?protocol=1'
+        if self.route in ('/mock/', '/mock/index.html', '/', '/index.html', '/live.html'):
             return '/softhead/'
         if self.route == '/mock/mobile.html':
             return '/softhead/mobile.html'
         if self.route == '/mock/recordings.html':
             return '/softhead/recordings.html'
-        if self.route in ('/', '/index.html', '/live.html'):
-            return '/softhead/debug/'
         return None
 
     def login_page(self, error=''):
@@ -679,14 +671,15 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         self.json_reply({'error': error}, 409 if error else 200)
 
     def redirect_panel(self):
-        path = urlsplit(self.path).path
-        if path not in ('/', '/softhead', '/softhead/debug'):
+        url = urlsplit(self.path)
+        base = '/softhead'
+        legacy = ('/', '/index.html', '/live.html', base, base + '/index.html',
+                  base + '/debug', base + '/debug/', base + '/debug/live.html', base + '/live.html')
+        obsolete_query = url.path == base + '/' and any(key in parse_qs(url.query) for key in ('mode', 'protocol'))
+        if url.path not in legacy and not obsolete_query:
             return False
-        destination = {'/': '/softhead/', '/softhead': '/softhead/', '/softhead/debug': '/softhead/debug/'}[path]
-        if path == '/' and self.proxied:
-            return False  # Existing NAS proxy maps /softhead/debug/ to /.
         self.send_response(308)
-        self.send_header('Location', destination)
+        self.send_header('Location', base + '/')
         self.send_header('Content-Length', '0')
         self.end_headers()
         return True
@@ -700,7 +693,7 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         filename = route.removeprefix('/mock/').lstrip('/')
         if not filename or filename == 'index.html':
             filename = 'index.html' if route.startswith('/mock/') else 'live.html'
-        if '/' in filename or filename not in self.server.web_files:
+        if filename in ('live.html', 'protocol-preview.mjs', 'display-check.js') or '/' in filename or filename not in self.server.web_files:
             self.send_error(404)
             return
         self.serving_static = True
@@ -911,15 +904,25 @@ input{{width:100%;color:inherit;background:#171b18}}button{{margin-top:4px;backg
         self.send_header('Content-Type', 'application/octet-stream')
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
-        while not head.stop_event.is_set() and self.session_alive():
-            try:
-                frame = queue.get(timeout=.5)
-                for output in denoise.push(frame) if denoise else (frame,):
+        last_keepalive = monotonic()
+        try:
+            while not head.stop_event.is_set() and self.session_alive():
+                try:
+                    frame = queue.get(timeout=.1 if denoise else .5)
+                    for output in denoise.push(frame) if denoise else (frame,):
+                        self.wfile.write(b'\x01' + output)
+                except Empty:
+                    if denoise:
+                        for output in denoise.flush():
+                            self.wfile.write(b'\x01' + output)
+                    if monotonic() - last_keepalive >= .5:
+                        self.wfile.write(b'\x00')
+                        last_keepalive = monotonic()
+            if denoise and self.session_alive():
+                for output in denoise.flush():
                     self.wfile.write(b'\x01' + output)
-            except Empty:
-                self.wfile.write(b'\x00')
-            except OSError:
-                return
+        except OSError:
+            return
 
 
 def main():

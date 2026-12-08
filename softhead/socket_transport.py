@@ -282,15 +282,17 @@ def serve(handler):
         trace('transport-error', error_type=type(error).__name__, errno=getattr(error, 'errno', None),
               reason=str(error)[:120] if isinstance(error, ValueError) else None)
     finally:
-        if upgraded:
-            trace('closed', reason=close_reason)
         if not upgraded:
             handler.close_connection = True
-        if audio:
+        # Release ownership and unregister before any diagnostic output. Even a
+        # failed release must not leave the socket registry occupied forever.
+        try:
             control.finish()
+        finally:
             with REGISTRY_LOCK:
-                control.audio = False
-        else:
-            control.finish()
-            with REGISTRY_LOCK:
-                sessions.pop(control.id, None)
+                if audio:
+                    control.audio = False
+                else:
+                    sessions.pop(control.id, None)
+        if upgraded:
+            trace('closed', reason=close_reason)

@@ -95,7 +95,7 @@ function releaseTouches() {
 }
 
 async function mount() {
-  const response = await fetch('./?mode=live', { cache: 'no-store', credentials: 'same-origin' });
+  const response = await fetch('./', { cache: 'no-store', credentials: 'same-origin' });
   if (!response.ok) throw new Error('登录已过期，请刷新页面重新登录');
   const pc = new DOMParser().parseFromString(await response.text(), 'text/html');
   if (!pc.querySelector('#radio')) throw new Error('登录已过期，请刷新页面重新登录');

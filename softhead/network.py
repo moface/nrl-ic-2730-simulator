@@ -4,7 +4,7 @@ from functools import partial
 from http.client import HTTPConnection, HTTPSConnection
 import socket
 import ssl
-from threading import Lock
+from threading import BoundedSemaphore, Lock, Thread
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -12,6 +12,8 @@ from urllib.request import HTTPHandler, HTTPSHandler, build_opener
 
 
 DNS_TTL = 600
+DNS_TIMEOUT = 1.0
+DNS_WORKERS = 4
 
 
 class DNSResolver:
@@ -19,26 +21,47 @@ class DNSResolver:
         self.lock = Lock()
         self.entries = {}
         self.refreshed = {}
+        self.workers = BoundedSemaphore(DNS_WORKERS)
 
-    def resolve(self, host, port, socket_type=socket.SOCK_STREAM, family=socket.AF_UNSPEC):
+    def resolve_async(self, host, port, socket_type=socket.SOCK_STREAM, family=socket.AF_UNSPEC):
+        """Return one shared background lookup; never block a radio event loop."""
         key = (host, port, socket_type, family)
         now = monotonic()
         with self.lock:
             cached = self.entries.get(key)
-            owner = cached is None or now >= cached[0]
-            if owner:
-                future = Future()
-                self.entries[key] = (now + DNS_TTL, future)
-            else:
-                future = cached[1]
-        if owner:
+            # A timed-out caller must not spawn another stuck system resolver.
+            if cached and (now < cached[0] or not cached[1].done()):
+                return cached[1]
+            future = Future()
+            self.entries[key] = (now + DNS_TTL, future)
+            if not self.workers.acquire(blocking=False):
+                self.entries[key] = (now + 3, future)
+                future.set_exception(TimeoutError('DNS lookup capacity exhausted'))
+                return future
+
+        def lookup():
             try:
                 future.set_result(socket.getaddrinfo(host, port, family=family, type=socket_type))
-            except OSError as error:
+            except Exception as error:
                 with self.lock:
-                    self.entries[key] = (monotonic() + 3, future)
+                    if self.entries.get(key, (None, None))[1] is future:
+                        self.entries[key] = (monotonic() + 3, future)
                 future.set_exception(error)
-        return future.result()
+            finally:
+                self.workers.release()
+
+        try:
+            # Daemon threads do not prevent shutdown if the OS resolver stalls.
+            Thread(target=lookup, name='softhead-dns', daemon=True).start()
+        except Exception as error:
+            self.workers.release()
+            with self.lock:
+                self.entries[key] = (now + 3, future)
+            future.set_exception(error)
+        return future
+
+    def resolve(self, host, port, socket_type=socket.SOCK_STREAM, family=socket.AF_UNSPEC):
+        return self.resolve_async(host, port, socket_type, family).result(timeout=DNS_TIMEOUT)
 
     def invalidate(self, host, port, socket_type=socket.SOCK_STREAM, family=socket.AF_UNSPEC):
         key = (host, port, socket_type, family)
@@ -47,7 +70,9 @@ class DNSResolver:
             if now - self.refreshed.get(key, float('-inf')) < 5:
                 return
             self.refreshed[key] = now
-            self.entries.pop(key, None)
+            cached = self.entries.get(key)
+            if not cached or cached[1].done():
+                self.entries.pop(key, None)
 
     def connect(self, address, timeout, source_address=None):
         last_error = None

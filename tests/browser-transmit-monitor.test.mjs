@@ -14,13 +14,14 @@ function setup(t) {
   globalThis.window={ addEventListener:(name,fn)=>events[name]=fn,dispatchEvent(){} };
   globalThis.document={ baseURI:'https://radio.example/softhead/',createElement:()=>row };
   globalThis.AudioContext=class {
-    state='running';
+    state='running'; sampleRate=8000; audioWorklet={addModule:async()=>{}};
     destination={};
     createGain() { return { gain:{ value:1 },connect(){} }; }
     createDynamicsCompressor() { return { threshold:{},knee:{},ratio:{},attack:{},release:{},connect(){} }; }
     resume() { return Promise.resolve(); }
     close() { this.state='closed';return Promise.resolve(); }
   };
+  globalThis.AudioWorkletNode=class {port={postMessage(){}};connect(){};};
   const context = new AudioContext();
   const playback = { input:context.createGain(),ensure:()=>context,setActive(){} };
   const monitor=mountTransmitMonitor({append(){}},'./debug/audio',true,{playback});

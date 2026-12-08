@@ -46,7 +46,7 @@ class ServerTests(unittest.TestCase):
             connection.close()
 
     def test_form_login_and_shared_session(self):
-        status, headers, body = self.request('/softhead/?mode=live')
+        status, headers, body = self.request('/softhead/')
         self.assertEqual(status, 200)
         self.assertIn(b'autocomplete="current-password"', body)
         self.assertNotIn('WWW-Authenticate', headers)
@@ -54,13 +54,33 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/softhead/?mode=live', login='wrong')[0], 401)
         status, headers, _ = self.request('/softhead/?mode=live', login='test-only-password')
         self.assertEqual(status, 303)
-        self.assertEqual(headers['Location'], '/softhead/?mode=live')
+        self.assertEqual(headers['Location'], '/softhead/')
         self.assertIn('Secure; HttpOnly; SameSite=Lax', headers['Set-Cookie'])
         cookie = headers['Set-Cookie'].split(';', 1)[0]
         self.assertEqual(self.request('/softhead/debug/live/state', cookie=cookie)[0], 200)
         self.assertIn(b'IC-2730E', self.request('/softhead/', cookie=cookie)[2])
         self.assertEqual(self.request('/softhead/debug/panel-live.mjs', cookie=cookie)[0], 200)
         self.assertEqual(self.request('/softhead/debug/live/state', cookie=cookie + '0')[0], 401)
+
+    def test_legacy_page_routes_return_to_live_root(self):
+        for path in ['/softhead/?mode=live', '/softhead/?protocol=1', '/softhead/debug',
+                     '/softhead/debug/', '/softhead/debug/live.html', '/softhead/live.html']:
+            with self.subTest(path=path):
+                status, headers, _ = self.request(path)
+                self.assertEqual(status, 308)
+                self.assertEqual(headers['Location'], '/softhead/')
+
+    def test_default_page_has_live_bootstrap_and_no_simulation_or_debug_links(self):
+        _, headers, _ = self.request('/softhead/', login='test-only-password')
+        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        status, _, body = self.request('/softhead/', cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn(b'window.panelIsLive = true', body)
+        self.assertIn(b'id="recordingLink"', body)
+        self.assertNotIn(b'href="./debug/"', body)
+        self.assertNotIn(b'?mode=live', body)
+        self.assertNotIn(b'src="protocol-preview.mjs"', body)
+        self.assertEqual(self.request('/softhead/protocol-preview.mjs', cookie=cookie)[0], 404)
 
     def test_mobile_login_returns_to_mobile_and_reuses_control_session(self):
         status, _, body = self.request('/softhead/mobile.html')
@@ -95,6 +115,7 @@ class ServerTests(unittest.TestCase):
                 head = SimpleNamespace(audio=listeners, stop_event=stop)
                 self.server.live = SimpleNamespace(active=head, expire_idle=lambda: None)
                 processor = Mock()
+                processor.flush.return_value = []
                 processor.push.return_value = [bytes([0xb0]) * 100]
                 with patch('softhead.server.SpeexDenoise', return_value=processor) as factory:
                     path = '/softhead/debug/audio' + ('?denoise=speex&suppression=-18' if denoised else '')
@@ -109,6 +130,35 @@ class ServerTests(unittest.TestCase):
                         factory.assert_not_called()
                         processor.push.assert_not_called()
                 listeners.unsubscribe.assert_called_once()
+
+    def test_denoise_tail_is_sent_after_idle_without_another_packet(self):
+        from queue import Empty
+        from threading import Event
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        _, headers, _ = self.request('/softhead/', login='test-only-password')
+        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        stop = Event()
+        class Queue:
+            calls = 0
+            def get(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    return bytes([0xa0])*100
+                stop.set()
+                raise Empty()
+        listeners = Mock(); listeners.subscribe.return_value = Queue()
+        head = SimpleNamespace(audio=listeners, stop_event=stop)
+        self.server.live = SimpleNamespace(active=head, expire_idle=lambda: None)
+        processor = Mock(); processor.push.return_value = []
+        processor.flush.side_effect = [[bytes([0xb0])*100], []]
+        with patch('softhead.server.SpeexDenoise', return_value=processor):
+            status, _, body = self.request('/softhead/debug/audio?denoise=speex', cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b'\x01'+bytes([0xb0])*100)
+        self.assertEqual(processor.flush.call_count, 2)
+        processor.close.assert_called_once()
+        listeners.unsubscribe.assert_called_once()
 
     def test_configurable_distinct_device_identity(self):
         options = {'enabled': True, 'host': 'nrl.example.org', 'callsign': 'N0CALL',

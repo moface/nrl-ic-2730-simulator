@@ -34,7 +34,7 @@ function fixture(t, { deny = false, rejectStart = false, delayed = false } = {})
     createMediaStreamSource() { return { connect() {} }; }
   };
   globalThis.AudioWorkletNode = class {
-    port = {}; constructor() { nodes.push(this); } connect() { return { connect() {} }; }
+    port = { postMessage(data) { this.session = data.active ? data.session : null; } }; constructor() { nodes.push(this); } connect() { return { connect() {} }; }
   };
   const button = new Button();
   const control = mountPtt({ buttons: [button], worklet: 'test-worklet', notify: () => assert.fail('Error escaped its own channel'),
@@ -45,7 +45,7 @@ function fixture(t, { deny = false, rejectStart = false, delayed = false } = {})
   control.setState(state);
   const press = () => button.handlers.pointerdown({ button: 0, pointerId: 1, preventDefault() {} });
   const release = () => button.handlers.pointerup({});
-  const samples = async () => { await pause(); await pause(); nodes.at(-1).port.onmessage({ data: new Int16Array(100) }); await pause(); };
+  const samples = async () => { await pause(); await pause(); nodes.at(-1).port.onmessage({ data: {session: nodes.at(-1).port.session, samples: new Int16Array(100)} }); await pause(); };
   t.after(() => { events.pagehide(); });
   return { press, release, samples, notices, statuses, sent, constraints, tracks, control, state,
     allow() { allow = true; startFails = false; }, resolveMic() { resolveMic(); } };
@@ -58,7 +58,7 @@ test('microphone failure clears on a valid retry and stays clear after confirmed
   const token = f.sent.find(x => x.action === 'tx-start').token;
   f.control.setState({ ...f.state, tx: true, tx_confirmed: true, tx_session: createHash('sha256').update(token).digest('hex'), flags: [['TX'], []] });
   assert.equal(f.statuses.at(-1), '机身已确认 TX'); assert.equal(f.notices.at(-1), '');
-  f.release(); await pause(); assert.equal(f.sent.at(-1).action, 'tx-stop'); assert.ok(f.tracks.every(x => x.stopped));
+  f.release(); await pause(); assert.equal(f.sent.at(-1).action, 'tx-stop'); assert.ok(f.tracks.every(x => !x.stopped));
 });
 test('failed start still sends stop, then recovery does not restore the old warning', async t => {
   const f = fixture(t, { rejectStart: true }); f.press(); await f.samples(); await pause();
@@ -84,5 +84,14 @@ test('release while awaiting refreshed readback never sends a late TX start', as
   const f = fixture(t); f.press(); f.control.setState({ ...f.state, host_fresh: false });
   await f.samples(); assert.ok(f.sent.some(x => x.action === 'ptt-sync'));
   f.release(); f.control.setState(f.state); await pause(); await pause();
-  assert.ok(!f.sent.some(x => x.action === 'tx-start')); assert.ok(f.tracks.every(x => x.stopped));
+  assert.ok(!f.sent.some(x => x.action === 'tx-start')); assert.ok(f.tracks.every(x => !x.stopped));
+});
+
+test('a prepared microphone stays warm across presses and stops on disconnect', async t => {
+ const f=fixture(t); await f.control.prepareMicrophone(); assert.equal(f.constraints.length,1);
+ assert.equal(f.sent.length,0); f.press(); await f.samples(); f.release(); await pause();
+ assert.ok(f.tracks.every(x=>!x.stopped));
+ f.press(); await f.samples(); f.release(); await pause();
+ assert.equal(f.constraints.length,1); assert.equal(f.sent.filter(x=>x.action==='tx-start').length,2);
+ f.control.setState({...f.state,online:false}); assert.ok(f.tracks.every(x=>x.stopped));
 });

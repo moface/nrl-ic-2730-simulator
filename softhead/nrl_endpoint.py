@@ -48,6 +48,7 @@ class NrlEndpoint:
         self.last_reply = None
         self.network_metrics = {'nrl': None, 'host': None}
         self._heartbeat_sent = self._host_probe_sent = None
+        self._dns_refresh = None
         self.address = address
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -75,17 +76,28 @@ class NrlEndpoint:
     def heartbeat(self, status=0):
         now = time.monotonic()
         interval = DNS_TTL if self.online else 6
-        if now - self.last_dns_check >= interval:
+        if self._dns_refresh is None and now - self.last_dns_check >= interval:
             self.last_dns_check = now
             if not self.online:
                 DNS_CACHE.invalidate(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
-            targets = DNS_CACHE.resolve(*self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
-            if targets and targets[0][4] != self.target:
-                self.target = targets[0][4]
-                self.socket.connect(self.target)
-                self.last_reply = None
-                self.network_metrics = {'nrl': None, 'host': None}
-                self._heartbeat_sent = self._host_probe_sent = None
+            self._dns_refresh = DNS_CACHE.resolve_async(
+                *self.address, socket_type=socket.SOCK_DGRAM, family=socket.AF_INET)
+        # Keep sending heartbeats, processing releases and ticking the PTT lease
+        # while DNS is pending. Only consume already-completed lookup results.
+        if self._dns_refresh is not None and self._dns_refresh.done():
+            refresh, self._dns_refresh = self._dns_refresh, None
+            try:
+                targets = refresh.result()
+            except OSError:
+                # Retain the working address and retry in about six seconds.
+                self.last_dns_check = now - interval + 6
+            else:
+                if targets and targets[0][4] != self.target:
+                    self.target = targets[0][4]
+                    self.socket.connect(self.target)
+                    self.last_reply = None
+                    self.network_metrics = {'nrl': None, 'host': None}
+                    self._heartbeat_sent = self._host_probe_sent = None
         self.send(2, status=status)
         self._heartbeat_sent = time.monotonic()
 

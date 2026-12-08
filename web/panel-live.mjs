@@ -102,6 +102,31 @@ function drawBand(raw, labels, level, meterBytes, lcdMuted, scanRange) {
     </svg>`;
 }
 
+// Keep the page header reachable, but open directly at the radio title.
+export function positionPanelOnOpen() {
+  if (document.body.classList.contains('mobile-page')) return;
+  const panel = document.getElementById('ic2730-panel');
+  if (!panel || location.hash && location.hash !== '#ic2730-panel') return;
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  const url = new URL(location.href); url.hash = 'ic2730-panel';
+  history.replaceState(history.state, '', url);
+  let interacted = false;
+  const userInteraction = () => { interacted = true; };
+  for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+    window.addEventListener(type, userInteraction, { once: true, passive: true });
+  }
+  const align = () => {
+    if (interacted) return;
+    const top = Math.max(0, Math.round(window.scrollY + panel.getBoundingClientRect().top - 16));
+    // Short desktop pages still need enough scroll range to move the header out.
+    document.body.style.minHeight = `calc(100svh + ${top}px)`;
+    window.scrollTo({ top, left: 0, behavior: 'instant' });
+  };
+  requestAnimationFrame(() => requestAnimationFrame(align));
+  window.addEventListener('load', align, { once: true });
+  document.fonts?.ready.then(align).catch(() => {});
+}
+
 export function mountRealPanel() {
   const $ = selector => document.querySelector(selector);
   const notice = $('#notice');
@@ -509,6 +534,11 @@ export function mountRealPanel() {
     try {
       const previous = state;
       state = await readLiveState(debug + 'live/state');
+      if (previous && (previous.network_enabled !== state.network_enabled ||
+          previous.online !== state.online || previous.power !== state.power ||
+          previous.control_context !== state.control_context || previous.station !== state.station)) {
+        window.dispatchEvent(new Event('panel-input-cancel'));
+      }
       if (!previous?.online || previous.station !== state.station) refreshSyncPending = true;
       setControlContext(state.control_context);
       if (state.live_available === false) {
@@ -531,6 +561,7 @@ export function mountRealPanel() {
     } catch (error) {
       if (error.status === 401) { closed = true; loginExpired = true; }
       state = null;
+      window.dispatchEvent(new Event('panel-input-cancel'));
       refreshSyncPending = true;
       fastPollUntil = 0;
       previousFrequencies = [];
@@ -540,6 +571,7 @@ export function mountRealPanel() {
     hasPolled = true;
     transmit.setState(networkPending || state?.page_control?.owned === false ? null : state);
     render();
+    if (state?.key_release_error) show(state.key_release_error, true);
     if (refreshSyncPending && state?.network_enabled && state.online && !networkPending &&
         !state.busy && !state.tx && !state.tx_releasing) {
       refreshSyncPending = false;
